@@ -112,3 +112,9 @@ and see the behavior described in the article.
 The fixture above supplies the first reproducible example for the article.
 The app plan covers the separate repository, multi-file factory work, and
 household milestones. [Shared recipe book plan](../prds/research/prd-shared-recipe-book.md)
+
+The multi-file factory test changes both the Intent permission rule and the Go
+HTTP handler in a fresh checkout. It carries the editor's failed HTTP check
+into revision and verifies that the original checkout's pending edits stay
+intact. The same verifier accepts a local proposal when working without model
+credentials. [Multi-file workflow](../examples/attractor/README.md#multi-file-repository-workflow)

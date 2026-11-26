@@ -56,6 +56,47 @@ to declare inputs from completed stages in the same saved run. The runner
 accepts regular UTF-8 files up to 64 KiB each and saves the exact hydrated
 model prompt. Relative references use the original DOT stage ID.
 
+## Multi-file repository workflow
+
+Use [repository.dot](factory/repository.dot) to work against a Git repository.
+Set `ATTRACTOR_FACTORY_SPEC` to a JSON file like this.
+
+```json
+{
+  "repository": "../recipe-book",
+  "requirement_file": "requirement.md",
+  "allowed_paths": ["policy.intent", "recipe.go"],
+  "checks": [["{intentc}", "build", "policy.intent"], ["go", "test", "./..."]]
+}
+```
+
+Paths in the spec resolve relative to the spec file. Set the editable paths
+and checks before the run and keep acceptance tests outside the editable
+paths. Each check is an argument list, and `{intentc}` uses the compiler from
+this checkout. The factory snapshots the target repository's committed
+`HEAD` and evaluates each proposal in a fresh checkout of that snapshot.
+The result is a Git patch for that revision.
+
+```sh
+export ATTRACTOR_FACTORY_SPEC=/path/to/factory-spec.json
+./cli run examples/attractor/factory/repository.dot multi-file-run
+```
+
+Inspect `package/candidate.patch` and `package/check.log` in the run
+directory at review. Approval releases the patch and its decision record.
+The verifier retains complete command output in `verify/check-full.log` or
+`recheck/check-full.log`. The source excerpt and patch each have a 60 KiB
+limit to fit Attractor's artifact inputs.
+
+To verify a proposal you've prepared locally, add `"proposal_file": "proposal.json"`
+to the spec and run [repository-local.dot](factory/repository-local.dot).
+The proposal uses the same JSON object as the model response, with a
+`files` mapping from declared relative paths to complete text contents.
+The local pipeline runs the same checkout, checks, and approval gate.
+
+Run the factory with a trusted spec. Use an OS sandbox or container to
+evaluate proposals from a provider you have not vetted.
+
 ## Pipeline handlers
 
 - Codergen uses `LLM_API_KEY` and a model set through `LLM_API_MODEL`, a DOT

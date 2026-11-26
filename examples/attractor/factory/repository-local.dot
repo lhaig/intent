@@ -1,0 +1,14 @@
+digraph LocalRepositoryFactory {
+    graph [goal="Compile and verify a supplied, scoped repository proposal"];
+    prepare [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py prepare", timeout=120s];
+    verify [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py verify local", timeout=600s];
+    package [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py package"];
+    approval [shape=hexagon, label="Release this verified patch?", input_artifacts="package/candidate.patch,package/check.log"];
+    declined [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py decline"];
+    release [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py release"];
+    start -> prepare -> verify -> package -> approval;
+    approval -> declined [label="[R] Reject"];
+    approval -> release [label="[A] Approve"];
+    declined -> end;
+    release -> end;
+}

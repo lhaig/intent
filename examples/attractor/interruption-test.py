@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from factory.acceptance import provider_answer, test_factory
+from factory.repository_acceptance import provider_answer as repository_answer, test_repository_factory
 
 cli = str(Path(sys.argv[1]).resolve())
 started = threading.Event()
@@ -24,6 +25,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/factory-"):
             prompt = request["messages"][-1]["content"]
             self.reply(200, {"choices": [{"message": {"content": provider_answer(self.path, prompt)}}]})
+            return
+        if self.path.startswith("/repository-"):
+            prompt = request["messages"][-1]["content"]
+            self.reply(200, {"choices": [{"message": {"content": repository_answer(self.path, prompt)}}]})
             return
         if self.path == "/workflow":
             prompt = request["messages"][-1]["content"]
@@ -188,4 +193,5 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
             assert json.loads((directory / "status.json").read_text())["outcome"] == "success"
         print("The plan, implement, and review pipeline completed with all provider artifacts.")
         test_factory(cli, work, env, f"http://127.0.0.1:{server.server_port}")
+        test_repository_factory(cli, work, env, f"http://127.0.0.1:{server.server_port}")
     server.shutdown()

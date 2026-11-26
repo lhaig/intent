@@ -92,6 +92,17 @@ verified Attractor work as a baseline commit before applying app changes.
 | 4. Meal plan and shared shopping list | Two people plan meals and use one list. Tests cover totals by planned servings, compatible units, different unit families, and checkbox state across two sessions. This completes the first household release. |
 | 5. Pasted-recipe import | An editor pastes a recipe, corrects a field, previews the draft, and saves it. Tests cover invalid provider output, provider failure, viewer denial, and the saved recipe matching the reviewed draft. |
 
+### Milestone 0 evidence
+
+The repository factory prepared a two-file change to the Intent permission
+rule and Go recipe handler. The first proposal still denied editor writes
+with HTTP 403. Revision received that test output, corrected the policy, and
+passed the fixed acceptance tests. The approved patch passed
+`git apply --check`. The test also exercises local proposals, rejection,
+failed revision, and an attempt to edit a protected test file. The source
+revision and pending working-tree edits stay intact. Reproduce with
+`make test-attractor-interruption`. [Repository workflow](../../examples/attractor/README.md#multi-file-repository-workflow)
+
 ## Factory and Intent feedback loop
 
 1. Write each milestone's acceptance checks and allowed edit paths before the

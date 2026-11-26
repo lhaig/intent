@@ -1,5 +1,6 @@
 """Trusted stage commands for the recipe permission factory fixture."""
 
+from contextlib import contextmanager
 import difflib
 import hashlib
 import json
@@ -44,14 +45,29 @@ def candidate_policy(base, response):
         raise ValueError("the baseline must have exactly one editable policy expression")
     return base.replace(BASELINE_RETURN, f"    return {expression};\n")
 
-def verify(stage, producer):
-    if producer not in {"generate", "revise"}:
+@contextmanager
+def verification(stage, producer, accepted_sources):
+    if producer not in accepted_sources:
         raise ValueError("unexpected proposal stage")
-    baseline = stage.parent / "prepare"
     patch_file = stage / "candidate.patch"
     patch_file.unlink(missing_ok=True)
     evidence = []
     try:
+        yield patch_file, evidence
+        evidence.append("\nVerification passed.\n")
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        evidence.append(f"\nVerification failed: {error}\n")
+        raise
+    finally:
+        output = "".join(evidence)
+        save(stage / "check-full.log", output)
+        tail = output.encode()[-56 * 1024:].decode(errors="ignore")
+        save(stage / "check.log", tail if tail == output else f"[Full output is in check-full.log]\n{tail}")
+
+
+def verify(stage, producer):
+    baseline = stage.parent / "prepare"
+    with verification(stage, producer, {"generate", "revise"}) as (patch_file, evidence):
         base = read(baseline / "policy.intent")
         candidate = candidate_policy(base, read(stage.parent / producer / "response.md"))
         with tempfile.TemporaryDirectory(prefix="candidate-", dir=stage) as temp:
@@ -79,12 +95,6 @@ def verify(stage, producer):
         if not patch:
             raise ValueError("the candidate produced an empty patch")
         save(patch_file, patch)
-        evidence.append("\nVerification passed.\n")
-    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-        evidence.append(f"\nVerification failed: {error}\n")
-        raise
-    finally:
-        save(stage / "check.log", "".join(evidence))
 
 def package(stage):
     for name in ("recheck", "verify"):
@@ -119,13 +129,12 @@ def record_decision(stage, approved):
     if not approved:
         raise ValueError("patch rejected by human reviewer")
 
-def main():
-    stage = Path(os.environ["ATTRACTOR_STAGE_DIR"])
+def dispatch(stage, prepare_stage, verify_stage):
     match sys.argv[1:]:
         case ["prepare"]:
-            prepare(stage)
+            prepare_stage(stage)
         case ["verify", producer]:
-            verify(stage, producer)
+            verify_stage(stage, producer)
         case ["package"]:
             package(stage)
         case ["release"]:
@@ -135,8 +144,12 @@ def main():
         case _:
             raise ValueError("unknown stage command")
 
-if __name__ == "__main__":
+def run_stages(prepare_stage, verify_stage):
     try:
-        main()
+        dispatch(Path(os.environ["ATTRACTOR_STAGE_DIR"]), prepare_stage, verify_stage)
     except (KeyError, ValueError, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    run_stages(prepare, verify)
