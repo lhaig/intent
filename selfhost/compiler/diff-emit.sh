@@ -83,6 +83,7 @@ CORPUS=(
   "selfhost/compiler/emit-fixtures/arrays.intent"
   "selfhost/compiler/emit-fixtures/unary.intent"
   "selfhost/compiler/emit-fixtures/quantifiers.intent"
+  "selfhost/compiler/emit-fixtures/postcondition_returns.intent"
   "selfhost/compiler/emit-fixtures/try_op.intent"
 )
 if [ "$TARGET" = js ]; then

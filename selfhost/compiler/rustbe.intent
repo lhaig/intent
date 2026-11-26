@@ -748,7 +748,7 @@ function generate_ctor_body_rest(body: Array<IrStmt>, funcs: Array<IrFunction>, 
             }
         }
         if not consumed {
-            out = out + generate_stmt(s, 2, false, funcs, mutated, array_params);
+            out = out + generate_stmt(s, 2, false, funcs, mutated, array_params, compiler_ir.empty_string_array_ir());
         }
         i = i + 1;
     }
@@ -816,7 +816,7 @@ public function generate_method(e: IrEntity, m: IrFunction, funcs: Array<IrFunct
     let needs_labeled: Bool = not ret_void and (len(m.ensures_clauses) > 0 or has_inv);
     if needs_labeled {
         out = out + "        let __result: " + map_type(m.return_type) + " = 'body: " + lbrace() + "\n";
-        out = out + generate_stmts(m.body, 3, true, funcs, mutated, compiler_ir.empty_string_array_ir());
+        out = out + generate_stmts(m.body, 3, true, funcs, mutated, compiler_ir.empty_string_array_ir(), postcondition_param_names(m));
         out = out + "        " + rbrace() + ";\n";
         out = out + generate_method_ensures(m, funcs, assertion);
         if has_inv {
@@ -824,7 +824,7 @@ public function generate_method(e: IrEntity, m: IrFunction, funcs: Array<IrFunct
         }
         out = out + "        __result\n";
     } else {
-        out = out + generate_stmts(m.body, 2, false, funcs, mutated, compiler_ir.empty_string_array_ir());
+        out = out + generate_stmts(m.body, 2, false, funcs, mutated, compiler_ir.empty_string_array_ir(), compiler_ir.empty_string_array_ir());
         out = out + generate_method_ensures(m, funcs, assertion);
         if has_inv {
             out = out + "        self.__check_invariants();\n";
@@ -1062,7 +1062,7 @@ public function generate_function(f: IrFunction, funcs: Array<IrFunction>, asser
     }
     if f.is_entry {
         let mutable out: String = fn_kw + "__intent_main() -> i64 " + lbrace() + "\n";
-        out = out + generate_stmts(f.body, 1, false, funcs, mutated, array_param_names(f));
+        out = out + generate_stmts(f.body, 1, false, funcs, mutated, array_param_names(f), compiler_ir.empty_string_array_ir());
         out = out + rbrace() + "\n";
         out = out + "\n";
         if f.is_async {
@@ -1096,12 +1096,12 @@ public function generate_function(f: IrFunction, funcs: Array<IrFunction>, asser
     let needs_labeled: Bool = len(f.ensures_clauses) > 0 and f.return_type.name != "Void";
     if needs_labeled {
         sig = sig + "    let __result: " + ret_ty + " = 'body: " + lbrace() + "\n";
-        sig = sig + generate_stmts(f.body, 2, true, funcs, mutated, array_param_names(f));
+        sig = sig + generate_stmts(f.body, 2, true, funcs, mutated, array_param_names(f), postcondition_param_names(f));
         sig = sig + "    " + rbrace() + ";\n";
         sig = sig + generate_contracts(f.ensures_clauses, "Postcondition failed: ", funcs, assertion);
         sig = sig + "    __result\n";
     } else {
-        sig = sig + generate_stmts(f.body, 1, false, funcs, mutated, array_param_names(f));
+        sig = sig + generate_stmts(f.body, 1, false, funcs, mutated, array_param_names(f), compiler_ir.empty_string_array_ir());
         sig = sig + generate_contracts(f.ensures_clauses, "Postcondition failed: ", funcs, assertion);
     }
     sig = sig + rbrace() + "\n";
@@ -1168,7 +1168,7 @@ public function generate_test(t: IrTest, funcs: Array<IrFunction>, mutated: Arra
         fn_kw = "async fn ";
     }
     out = out + fn_kw + fn_name + "() " + lbrace() + "\n";
-    out = out + generate_stmts(t.body, 1, false, funcs, mutated, compiler_ir.empty_string_array_ir());
+    out = out + generate_stmts(t.body, 1, false, funcs, mutated, compiler_ir.empty_string_array_ir(), compiler_ir.empty_string_array_ir());
     out = out + rbrace() + "\n";
     return out;
 }
@@ -1302,11 +1302,25 @@ public function array_param_names(f: IrFunction) returns Array<String> {
     return out;
 }
 
-public function generate_stmts(stmts: Array<IrStmt>, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>) returns String {
+// A result block exits before ensures runs. Keep directly returned owned
+// parameters available for the postcondition.
+function postcondition_param_names(f: IrFunction) returns Array<String> {
+    let mutable names: Array<String> = [];
+    if len(f.ensures_clauses) > 0 {
+        let mutable i: Int = 0;
+        while i < len(f.params) {
+            names.push(f.params[i].name);
+            i = i + 1;
+        }
+    }
+    return names;
+}
+
+public function generate_stmts(stmts: Array<IrStmt>, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>, postcondition_params: Array<String>) returns String {
     let mutable out: String = "";
     let mutable i: Int = 0;
     while i < len(stmts) {
-        out = out + generate_stmt(stmts[i], level, in_labeled, funcs, mutated, array_params);
+        out = out + generate_stmt(stmts[i], level, in_labeled, funcs, mutated, array_params, postcondition_params);
         i = i + 1;
     }
     return out;
@@ -1315,7 +1329,7 @@ public function generate_stmts(stmts: Array<IrStmt>, level: Int, in_labeled: Boo
 // generate_stmt — mirrors generateStmt. Inside an ensures labeled block
 // (in_labeled), `return X` becomes `break 'body X` and bare `return` becomes
 // `break 'body`. Unsupported kinds fail the gate loudly.
-public function generate_stmt(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>) returns String {
+public function generate_stmt(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>, postcondition_params: Array<String>) returns String {
     let ind: String = indent_str(level);
     if s.kind == compiler_ir.irst_return() {
         if s.expr.kind == compiler_ir.irex_void() {
@@ -1326,7 +1340,10 @@ public function generate_stmt(s: IrStmt, level: Int, in_labeled: Bool, funcs: Ar
         }
         // A non-Copy field-access / index return value is cloned to avoid moving out of
         // its owner (mirrors stage1's ReturnStmt clone, gated by the value's own type).
-        let rv: String = clone_place_value(gen_stmt_value(s.expr, funcs, level), s.expr, s.expr.expr_type);
+        let mutable rv: String = clone_place_value(gen_stmt_value(s.expr, funcs, level), s.expr, s.expr.expr_type);
+        if s.expr.kind == compiler_ir.irex_var() and name_in_array(postcondition_params, s.expr.name) {
+            rv = clone_if_needed(rv, s.expr);
+        }
         if in_labeled {
             return ind + "break 'body " + rv + ";\n";
         }
@@ -1382,13 +1399,13 @@ public function generate_stmt(s: IrStmt, level: Int, in_labeled: Bool, funcs: Ar
         return ind + "continue;\n";
     }
     if s.kind == compiler_ir.irst_if() {
-        return generate_if(s, level, in_labeled, funcs, mutated, array_params);
+        return generate_if(s, level, in_labeled, funcs, mutated, array_params, postcondition_params);
     }
     if s.kind == compiler_ir.irst_while() {
-        return generate_while(s, level, in_labeled, funcs, mutated, array_params);
+        return generate_while(s, level, in_labeled, funcs, mutated, array_params, postcondition_params);
     }
     if s.kind == compiler_ir.irst_for() {
-        return generate_for(s, level, in_labeled, funcs, mutated, array_params);
+        return generate_for(s, level, in_labeled, funcs, mutated, array_params, postcondition_params);
     }
     return ind + "// unsupported stmt\n";
 }
@@ -1400,10 +1417,10 @@ public function generate_stmt(s: IrStmt, level: Int, in_labeled: Bool, funcs: Ar
 // stage1. Bodies indent one level deeper than the `if`.
 // Braces in the emitted Rust go through lbrace()/rbrace() — a literal `{`/`}` in
 // an Intent string lexes as string interpolation.
-public function generate_if(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>) returns String {
+public function generate_if(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>, postcondition_params: Array<String>) returns String {
     let ind: String = indent_str(level);
     let mutable out: String = ind + "if " + generate_expr(s.expr, funcs) + " " + lbrace() + "\n";
-    out = out + generate_stmts(s.then_body, level + 1, in_labeled, funcs, mutated, array_params);
+    out = out + generate_stmts(s.then_body, level + 1, in_labeled, funcs, mutated, array_params, postcondition_params);
     out = out + ind + rbrace();
     if s.has_else {
         let mutable is_else_if: Bool = false;
@@ -1415,11 +1432,11 @@ public function generate_if(s: IrStmt, level: Int, in_labeled: Bool, funcs: Arra
         if is_else_if {
             let ei: IrStmt = s.else_body[0];
             out = out + " else if " + generate_expr(ei.expr, funcs) + " " + lbrace() + "\n";
-            out = out + generate_stmts(ei.then_body, level + 1, in_labeled, funcs, mutated, array_params);
+            out = out + generate_stmts(ei.then_body, level + 1, in_labeled, funcs, mutated, array_params, postcondition_params);
             out = out + ind + rbrace();
             if ei.has_else {
                 out = out + " else " + lbrace() + "\n";
-                out = out + generate_stmts(ei.else_body, level + 1, in_labeled, funcs, mutated, array_params);
+                out = out + generate_stmts(ei.else_body, level + 1, in_labeled, funcs, mutated, array_params, postcondition_params);
                 out = out + ind + rbrace() + "\n";
             } else {
                 out = out + "\n";
@@ -1427,7 +1444,7 @@ public function generate_if(s: IrStmt, level: Int, in_labeled: Bool, funcs: Arra
             return out;
         }
         out = out + " else " + lbrace() + "\n";
-        out = out + generate_stmts(s.else_body, level + 1, in_labeled, funcs, mutated, array_params);
+        out = out + generate_stmts(s.else_body, level + 1, in_labeled, funcs, mutated, array_params, postcondition_params);
         out = out + ind + rbrace() + "\n";
         return out;
     }
@@ -1437,17 +1454,17 @@ public function generate_if(s: IrStmt, level: Int, in_labeled: Bool, funcs: Arra
 
 // generate_while — mirrors generateWhileStmt's no-contract path: `while COND {`
 // ... `}`. Loop invariants / decreases (the contract path) land with contracts.
-public function generate_while(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>) returns String {
+public function generate_while(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>, postcondition_params: Array<String>) returns String {
     let ind: String = indent_str(level);
     let mutable out: String = ind + "while " + generate_expr(s.expr, funcs) + " " + lbrace() + "\n";
-    out = out + generate_stmts(s.then_body, level + 1, in_labeled, funcs, mutated, array_params);
+    out = out + generate_stmts(s.then_body, level + 1, in_labeled, funcs, mutated, array_params, postcondition_params);
     out = out + ind + rbrace() + "\n";
     return out;
 }
 
 // generate_for — mirrors generateForInStmt: `for VAR in (START..END) {` for a
 // range iterable, else `for VAR in EXPR.iter() {`.
-public function generate_for(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>) returns String {
+public function generate_for(s: IrStmt, level: Int, in_labeled: Bool, funcs: Array<IrFunction>, mutated: Array<String>, array_params: Array<String>, postcondition_params: Array<String>) returns String {
     let ind: String = indent_str(level);
     let mutable out: String = ind + "for " + s.name + " in ";
     if s.expr.kind == compiler_ir.irex_range() {
@@ -1456,7 +1473,7 @@ public function generate_for(s: IrStmt, level: Int, in_labeled: Bool, funcs: Arr
         out = out + generate_expr(s.expr, funcs) + ".iter()";
     }
     out = out + " " + lbrace() + "\n";
-    out = out + generate_stmts(s.then_body, level + 1, in_labeled, funcs, mutated, array_params);
+    out = out + generate_stmts(s.then_body, level + 1, in_labeled, funcs, mutated, array_params, postcondition_params);
     out = out + ind + rbrace() + "\n";
     return out;
 }

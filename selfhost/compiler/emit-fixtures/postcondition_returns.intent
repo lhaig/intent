@@ -1,0 +1,58 @@
+module postcondition_returns version "1.0.0";
+
+entity Quantity {
+    field count: Int;
+
+    constructor(count: Int) {
+        self.count = count;
+    }
+
+    method keep(other: String) returns String
+        ensures len(other) > 0
+    {
+        return other;
+    }
+}
+
+function choose(first: Bool, left: String, right: String) returns String
+    ensures first implies result == left
+{
+    if first {
+        return left;
+    }
+    return right;
+}
+
+function keep_quantity(quantity: Quantity) returns Quantity
+    ensures result.count == quantity.count
+{
+    return quantity;
+}
+
+function must_be_rice(value: String) returns String
+    ensures result == value and value == "rice"
+{
+    return value;
+}
+
+function fail_the_contract() returns Void {
+    print(must_be_rice("lentils"));
+}
+
+entry function main() returns Int {
+    print(choose(true, "rice", "lemon"));
+    return 0;
+}
+
+test "returned String parameter remains available to ensures" {
+    assert_eq(choose(true, "rice", "lemon"), "rice");
+    assert_eq(choose(false, "rice", "lemon"), "lemon");
+}
+
+test "postconditions can read returned parameters in functions and methods" {
+    let original: Quantity = Quantity(2);
+    let kept: Quantity = keep_quantity(original);
+    let other: String = original.keep("lemon");
+    assert_eq(kept.count, 2);
+    assert_eq(other, "lemon");
+}

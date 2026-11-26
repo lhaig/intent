@@ -415,6 +415,8 @@ type generator struct {
 	allExterns      map[string]*ir.ExternFunction // all extern (FFI) functions across all modules
 	mutatedVars     map[string]bool               // variables assigned to in current function body
 
+	postconditionParams map[string]bool // parameters kept available until ensures has run
+
 	// Phase 22 / ADR 0033: when true, contract checks emit
 	// `debug_assert!(...)` instead of `assert!(...)`. cargo's --release
 	// profile then compiles the calls out. User-written assertion
@@ -703,13 +705,7 @@ func (g *generator) generateFunction(f *ir.Function) {
 		needsLabeledBlock := len(f.Ensures) > 0 && f.ReturnType != nil && f.ReturnType.Name != "Void"
 
 		if needsLabeledBlock {
-			g.emitLinef("let __result: %s = 'body: {\n", g.fnResultType(f))
-			g.incIndent()
-			g.inLabeledBlock = true
-			g.generateStmtsWithArrayRef(f.Body, arrayRefParams)
-			g.inLabeledBlock = false
-			g.decIndent()
-			g.emitLine("};")
+			g.generateResultBlock(g.fnResultType(f), f.Body, arrayRefParams, f.Params)
 
 			g.ensuresContext = true
 			for _, ens := range f.Ensures {
@@ -1010,13 +1006,11 @@ func (g *generator) generateMethod(e *ir.Entity, m *ir.Method) {
 	needsLabeledBlock := (m.ReturnType != nil && m.ReturnType.Name != "Void") && (len(m.Ensures) > 0 || hasInvariants)
 
 	if needsLabeledBlock {
-		g.emitLinef("let __result: %s = 'body: {\n", g.mapType(m.ReturnType))
-		g.incIndent()
-		g.inLabeledBlock = true
-		g.generateStmts(m.Body)
-		g.inLabeledBlock = false
-		g.decIndent()
-		g.emitLine("};")
+		var postconditionParams []*ir.Param
+		if len(m.Ensures) > 0 {
+			postconditionParams = m.Params
+		}
+		g.generateResultBlock(g.mapType(m.ReturnType), m.Body, nil, postconditionParams)
 
 		g.ensuresContext = true
 		for _, ens := range m.Ensures {
@@ -1216,6 +1210,21 @@ func (g *generator) generateIntent(i *ir.Intent) {
 
 // --- Statement generation ---
 
+func (g *generator) generateResultBlock(resultType string, body []ir.Stmt, arrayRefParams map[string]bool, params []*ir.Param) {
+	g.emitLinef("let __result: %s = 'body: {\n", resultType)
+	g.incIndent()
+	g.inLabeledBlock = true
+	g.postconditionParams = make(map[string]bool, len(params))
+	for _, param := range params {
+		g.postconditionParams[param.Name] = true
+	}
+	g.generateStmtsWithArrayRef(body, arrayRefParams)
+	g.postconditionParams = nil
+	g.inLabeledBlock = false
+	g.decIndent()
+	g.emitLine("};")
+}
+
 func (g *generator) generateStmts(stmts []ir.Stmt) {
 	g.generateStmtsWithArrayRef(stmts, nil)
 }
@@ -1293,6 +1302,10 @@ func (g *generator) generateStmt(s ir.Stmt, arrayRefParams map[string]bool) {
 		var retValueStr string
 		if stmt.Value != nil {
 			retValueStr = g.generateExpr(stmt.Value, arrayRefParams)
+			// A postcondition may read an owned parameter after the result block.
+			if param, ok := stmt.Value.(*ir.VarRef); ok && g.postconditionParams[param.Name] {
+				retValueStr = g.cloneIfNeeded(retValueStr, param)
+			}
 			// Clone non-Copy field-access / index-access return values
 			// to avoid partial moves (mirror of the AssignStmt logic).
 			if fa, ok := stmt.Value.(*ir.FieldAccessExpr); ok && !isCopyType(fa.Type) {

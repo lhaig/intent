@@ -197,6 +197,30 @@ entry function main() returns Int { return 0; }
 	}
 }
 
+func TestRunTestsRustPostconditionReturns(t *testing.T) {
+	if _, err := exec.LookPath("cargo"); err != nil {
+		t.Skip("cargo not available")
+	}
+	fixture := filepath.Join("..", "..", "selfhost", "compiler", "emit-fixtures", "postcondition_returns.intent")
+	source, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the parity fixture within the self-hosted compiler's builtin set.
+	path := writeTempIntent(t, string(source)+`
+test "postconditions still run on returning a parameter" {
+    assert_panics(|| -> Void => fail_the_contract());
+}
+`)
+	results, err := RunTests(path, TestRunOptions{Targets: []string{"rust"}})
+	if err != nil {
+		t.Fatalf("runner returned harness error: %v", err)
+	}
+	if len(results) != 3 || AnyFailures(results) {
+		t.Fatalf("expected three passing tests, got %+v", results)
+	}
+}
+
 func TestRunTestsAllTargetsAgreement(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available")
