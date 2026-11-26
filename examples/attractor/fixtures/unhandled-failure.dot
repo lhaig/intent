@@ -1,0 +1,6 @@
+digraph CI {
+    start [shape=Mdiamond]
+    triage [shape=box]
+    done [shape=Msquare]
+    start -> triage -> done
+}

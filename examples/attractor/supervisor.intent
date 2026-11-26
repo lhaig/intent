@@ -1,0 +1,87 @@
+module attractor_supervisor version "0.1.0";
+
+import "dot.intent";
+import "edge_selection.intent";
+import "engine.intent";
+import "types.intent";
+
+public entity ManagerConfig {
+    field child_file: String;
+    field autostart: Bool;
+    field wait: Bool;
+    field max_cycles: Int;
+    field interval_ms: Int;
+    field stop_condition: String;
+
+    constructor(child_file: String, autostart: Bool, wait: Bool, max_cycles: Int, interval_ms: Int, stop_condition: String) {
+        self.child_file = child_file;
+        self.autostart = autostart;
+        self.wait = wait;
+        self.max_cycles = max_cycles;
+        self.interval_ms = interval_ms;
+        self.stop_condition = stop_condition;
+    }
+}
+
+public function read_config(graph: PipelineGraph, node: NodeAttr) returns Result<ManagerConfig, String> {
+    let file_name: String = graph.attributes.get("stack.child_dotfile", "");
+    let work_dir: String = graph.attributes.get("stack.child_workdir", "");
+    let mutable child_file: String = file_name[0..len(file_name)];
+    if work_dir != "" and file_name != "" and not file_name.starts_with("/") {
+        child_file = work_dir + "/" + file_name;
+    }
+    let autostart: String = node.attributes.get("stack.child_autostart", "true");
+    let cycles: Int = attractor_dot.parse_nonnegative_integer(node.attributes.get("manager.max_cycles", "1000"));
+    let interval: Int = attractor_dot.parse_duration_ms(node.attributes.get("manager.poll_interval", "45s"));
+    let condition: String = node.attributes.get("manager.stop_condition", "");
+    if cycles < 1 or interval < 0 or (autostart != "true" and autostart != "false") {
+        return Err("invalid child supervisor configuration");
+    }
+    let checked: Result<Bool, String> = attractor_edge_selection.validate_condition(condition);
+    if checked.is_err() {
+        return Err("invalid manager.stop_condition");
+    }
+    let actions: String = node.attributes.get("manager.actions", "observe,wait");
+    let entries: Array<String> = actions.split(",");
+    let mutable wait: Bool = false;
+    for action in entries {
+        if action.trim() == "wait" {
+            wait = true;
+        } else if action.trim() != "observe" {
+            return Err("unsupported manager action " + action);
+        }
+    }
+    return Ok(ManagerConfig(child_file, autostart == "true", wait, cycles, interval, condition));
+}
+
+public function telemetry(child: RunState) returns Map<String, String> {
+    let mutable updates: Map<String, String> = [];
+    let status: String = child.status;
+    let mutable phase: String = status[0..len(status)];
+    if status == "success" {
+        phase = "completed";
+    }
+    updates.set("stack.child.status", phase);
+    updates.set("stack.child.outcome", status);
+    updates.set("stack.child.current_node", child.current_node);
+    updates.set("stack.child.completed_nodes", len(child.completed_nodes).to_string());
+    return updates;
+}
+
+public function manager_outcome(child: RunState, condition: String, limit_reached: Bool) returns Outcome {
+    let suggested: Array<String> = [];
+    let updates: Map<String, String> = telemetry(child);
+    if child.status == "success" {
+        return Outcome(Success, "", "child completed", "", suggested, updates);
+    }
+    if child.status == "failed" {
+        return Outcome(Fail, "", "", "child failed: " + child.error, suggested, updates);
+    }
+    if condition != "" and attractor_edge_selection.evaluate_condition(condition, child.status, "", updates) {
+        return Outcome(Success, "", "manager stop condition satisfied", "", suggested, updates);
+    }
+    if limit_reached {
+        return Outcome(Fail, "", "", "manager cycle limit exceeded", suggested, updates);
+    }
+    return Outcome(Retry, "", "", "", suggested, updates);
+}

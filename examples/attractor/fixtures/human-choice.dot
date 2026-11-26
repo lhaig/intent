@@ -1,0 +1,13 @@
+digraph Review {
+    start [shape=Mdiamond]
+    approval [shape=hexagon, label="Review the report"]
+    publish [type=conditional]
+    revise [type=conditional]
+    done [shape=Msquare]
+
+    start -> approval
+    approval -> publish [label="[P] Publish report"]
+    approval -> revise [label="[R] Revise report"]
+    publish -> done
+    revise -> done
+}

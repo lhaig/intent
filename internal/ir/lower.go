@@ -21,6 +21,9 @@ type lowerer struct {
 	implOrigins map[string]string // "Entity.Method" -> "Trait"
 	functions   map[string]*checker.FuncInfo
 
+	// Lexically resolved calls through a variable with a function type.
+	closureCalls map[*ast.CallExpr]bool
+
 	// old() capture state for current method/constructor/while
 	oldCounter  int
 	oldCaptures []*OldCapture
@@ -38,10 +41,10 @@ type lowerer struct {
 	joinHandleVars map[string]bool
 }
 
-// Lower transforms a single-file AST program into an IR Module.
-func Lower(prog *ast.Program, result *checker.CheckResult) *Module {
-	l := &lowerer{
+func newLowerer(result *checker.CheckResult) *lowerer {
+	return &lowerer{
 		exprTypes:          result.ExprTypes,
+		closureCalls:       result.ClosureCalls,
 		entities:           result.Entities,
 		enums:              result.Enums,
 		traits:             result.Traits,
@@ -52,6 +55,11 @@ func Lower(prog *ast.Program, result *checker.CheckResult) *Module {
 		instantiations:     make(map[string][][]*checker.Type),
 		funcInstantiations: make(map[string][][]*checker.Type),
 	}
+}
+
+// Lower transforms a single-file AST program into an IR Module.
+func Lower(prog *ast.Program, result *checker.CheckResult) *Module {
+	l := newLowerer(result)
 
 	modName := ""
 	if prog.Module != nil {
@@ -77,18 +85,7 @@ func LowerAll(registry map[string]*ast.Program, sortedPaths []string, result *ch
 
 	entryPath := sortedPaths[len(sortedPaths)-1]
 
-	l := &lowerer{
-		exprTypes:          result.ExprTypes,
-		entities:           result.Entities,
-		enums:              result.Enums,
-		traits:             result.Traits,
-		implOrigins:        result.ImplOrigins,
-		functions:          result.Functions,
-		genericEntityDecls: make(map[string]*ast.EntityDecl),
-		genericFuncDecls:   make(map[string]*ast.FunctionDecl),
-		instantiations:     make(map[string][][]*checker.Type),
-		funcInstantiations: make(map[string][][]*checker.Type),
-	}
+	l := newLowerer(result)
 
 	// Build reverse map: directory -> package name
 	dirToPackage := make(map[string]string)
@@ -1735,7 +1732,11 @@ func (l *lowerer) resolveCallKind(expr *ast.CallExpr) (CallKind, string) {
 		return CallConstructor, ""
 	}
 
-	// Regular function call (or closure variable call — both use same syntax)
+	if l.closureCalls[expr] {
+		return CallClosure, ""
+	}
+
+	// Regular function call
 	return CallFunction, ""
 }
 

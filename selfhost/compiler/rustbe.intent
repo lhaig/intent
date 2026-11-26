@@ -2048,7 +2048,7 @@ public function generate_call(e: IrExpr, funcs: Array<IrFunction>) returns Strin
             out = out + ", ";
         }
         let mutable a: String = generate_expr(e.children[i], funcs);
-        if param_is_arrayref(funcs, e.name, i) {
+        if e.call_kind != compiler_ir.callkind_closure() and param_is_arrayref(funcs, e.name, i) {
             if not starts_with_amp(a) {
                 a = "&" + a;
             }

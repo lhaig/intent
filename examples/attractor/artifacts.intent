@@ -1,0 +1,53 @@
+module attractor_artifacts version "0.1.0";
+
+import "dot.intent";
+import "types.intent";
+import "validation.intent";
+
+extern function read_stage_artifact(root: String, stage: String, name: String) returns Result<String, String>
+    from "attractor_native::read_stage_artifact";
+
+public function requires_saved_run(graph: PipelineGraph) returns Bool {
+    for node in graph.nodes {
+        if node.attributes.get("input_artifacts", "") != "" {
+            return true;
+        }
+    }
+    return false;
+}
+
+public function render_artifact_inputs(node: NodeAttr, run_dir: String, completed: Array<String>) returns Result<String, String> {
+    let declared: String = node.attributes.get("input_artifacts", "");
+    if declared == "" {
+        return Ok("");
+    }
+    let references: Array<String> = declared.split(",");
+    let mutable rendered: String = "";
+    for reference in references {
+        let name: String = reference.trim();
+        let parts: Array<String> = name.split("/");
+        if len(parts) != 2 or parts[0].trim() == "" or parts[1].trim() == "" {
+            return Err("expected a stage/file artifact reference: " + name);
+        }
+        if not attractor_validation.string_array_contains(completed, len(completed), parts[0]) {
+            return Err("artifact stage has not completed: " + parts[0]);
+        }
+        let read_result: Result<String, String> = read_stage_artifact(run_dir, parts[0], parts[1]);
+        if read_result.is_err() {
+            let details: String = match read_result {
+                Ok(_) => "",
+                Err(message) => message,
+            };
+            return Err("cannot read artifact " + name + ": " + details);
+        }
+        let content: String = match read_result {
+            Ok(text) => text,
+            Err(_) => "",
+        };
+        rendered = rendered + "\n\n--- Artifact: " + name + " ---\n" + content;
+        if len(rendered) > 131072 {
+            return Err("combined artifact inputs exceed 131072 characters");
+        }
+    }
+    return Ok(rendered);
+}

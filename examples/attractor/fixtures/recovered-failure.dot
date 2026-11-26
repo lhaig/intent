@@ -1,0 +1,9 @@
+digraph CI {
+    start [shape=Mdiamond]
+    triage [shape=box]
+    recover [type=conditional]
+    done [shape=Msquare]
+    start -> triage
+    triage -> recover [condition="outcome=fail"]
+    recover -> done
+}

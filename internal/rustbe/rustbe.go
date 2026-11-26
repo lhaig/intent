@@ -1709,6 +1709,13 @@ func (g *generator) generateCallExpr(expr *ir.CallExpr, arrayRefParams map[strin
 	case ir.CallVariant:
 		return g.generateVariantConstructor(expr, arrayRefParams)
 
+	case ir.CallClosure:
+		args := make([]string, len(expr.Args))
+		for i, arg := range expr.Args {
+			args[i] = g.cloneIfNeeded(g.generateExpr(arg, arrayRefParams), arg)
+		}
+		return fmt.Sprintf("%s(%s)", expr.Function, strings.Join(args, ", "))
+
 	case ir.CallConstructor:
 		args := make([]string, len(expr.Args))
 		entity := g.entities[expr.Function]

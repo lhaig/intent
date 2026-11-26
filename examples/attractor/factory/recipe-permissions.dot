@@ -1,0 +1,23 @@
+digraph RecipePermissionFactory {
+    graph [goal="Allow cookbook editors to save recipe changes while preserving viewer and outsider restrictions"];
+    prepare [shape=parallelogram, tool_command="python3 examples/attractor/factory/factory.py prepare"];
+    plan [prompt="Plan the smallest Intent policy change for: $goal. Summarize the expected API behavior.", input_artifacts="prepare/requirement.md,prepare/policy.intent"];
+    generate [prompt="Implement the plan. Return only the single Intent Boolean expression for can_edit_recipe, using role, string comparisons, and Boolean operators. Return no function or surrounding prose.", input_artifacts="prepare/requirement.md,prepare/policy.intent,plan/response.md"];
+    verify [shape=parallelogram, tool_command="python3 examples/attractor/factory/factory.py verify generate", timeout=120s];
+    revise [prompt="Revise the failed proposal using the compiler and test output. Return only the corrected single Intent Boolean expression for can_edit_recipe.", input_artifacts="prepare/requirement.md,generate/response.md,verify/check.log"];
+    recheck [shape=parallelogram, tool_command="python3 examples/attractor/factory/factory.py verify revise", timeout=120s];
+    package [shape=parallelogram, tool_command="python3 examples/attractor/factory/factory.py package"];
+    review [prompt="Review the actual candidate patch against the requirement and verification log. Summarize whether the API behavior is covered. Cite the evidence and any concern for the human reviewer.", input_artifacts="prepare/requirement.md,package/candidate.patch,package/check.log"];
+    approval [shape=hexagon, label="Release this verified patch?", input_artifacts="package/candidate.patch,package/check.log,review/response.md"];
+    declined [shape=parallelogram, tool_command="python3 examples/attractor/factory/factory.py decline"];
+    release [shape=parallelogram, tool_command="python3 examples/attractor/factory/factory.py release"];
+    start -> prepare -> plan -> generate -> verify;
+    verify -> revise [condition="outcome=fail"];
+    verify -> package [condition="outcome=success"];
+    revise -> recheck -> package [condition="outcome=success"];
+    package -> review -> approval;
+    approval -> declined [label="[R] Reject"];
+    approval -> release [label="[A] Approve"];
+    declined -> end;
+    release -> end;
+}

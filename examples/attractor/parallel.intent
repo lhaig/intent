@@ -1,7 +1,117 @@
 module attractor_parallel version "0.1.0";
 
-import "types.intent";
+import "dot.intent";
+import "edge_selection.intent";
 import "retry.intent";
+import "types.intent";
+
+function is_join(node: NodeAttr) returns Bool {
+    return attractor_types.resolved_handler_type(node) == "parallel.fan_in";
+}
+
+function distances_from(edges: Array<EdgeAttr>, root: String) returns Map<String, Int> {
+    let mutable distances: Map<String, Int> = [];
+    let mutable queue: Array<String> = [root[0..len(root)]];
+    distances.set(root, 0);
+    let mutable head: Int = 0;
+    while head < len(queue) {
+        let id: String = queue[head];
+        let distance: Int = distances.get(id, 0) + 1;
+        let outgoing: Array<EdgeAttr> = attractor_edge_selection.edges_from_node(edges, len(edges), id);
+        for edge in outgoing {
+            let target: String = edge.to_node;
+            if not distances.contains(target) {
+                queue.push(target[0..len(target)]);
+                distances.set(target, distance);
+            }
+        }
+        head = head + 1;
+    }
+    return distances;
+}
+
+// A nested split may encounter its own fan-in before the enclosing fan-in.
+// Find the nearest join that all branch roots can reach.
+public function find_join(graph: PipelineGraph, outgoing: Array<EdgeAttr>) returns String {
+    let mutable totals: Map<String, Int> = [];
+    let mutable reached: Map<String, Int> = [];
+    for edge in outgoing {
+        let distances: Map<String, Int> = distances_from(graph.edges, edge.to_node);
+        for node in graph.nodes {
+            if is_join(node) and distances.contains(node.id) {
+                let target: String = node.id;
+                let total: Int = totals.get(target, 0) + distances.get(target, 0);
+                let count: Int = reached.get(target, 0) + 1;
+                totals.set(target[0..len(target)], total);
+                reached.set(target, count);
+            }
+        }
+    }
+
+    let mutable best: String = "";
+    let mutable best_distance: Int = -1;
+    for node in graph.nodes {
+        if is_join(node) and reached.get(node.id, 0) == len(outgoing) {
+            let distance: Int = totals.get(node.id, 0);
+            if best_distance < 0 or distance < best_distance {
+                best = node.id;
+                best_distance = distance;
+            }
+        }
+    }
+    return best;
+}
+
+function candidate_value(results: String, index: Int, key: String) returns String {
+    let selected: Option<String> = json_path(results, index.to_string() + "." + key);
+    return match selected {
+        Some(value) => value,
+        None => "",
+    };
+}
+
+function candidate_rank(result_status: String) returns Int {
+    if result_status == "success" {
+        return 2;
+    }
+    if result_status == "partial_success" {
+        return 1;
+    }
+    return 0;
+}
+
+public function fan_in(context: PipelineContext, selected_id: String) returns Outcome {
+    let results: String = context.get_value("parallel.results", "");
+    let count: Int = attractor_dot.parse_nonnegative_integer(context.get_value("parallel.result_count", ""));
+    let mutable best_rank: Int = 0;
+    let mutable best_score: Int = -1;
+    let mutable best_id: String = "";
+    let mutable best_status: String = "";
+    for index in 0..count {
+        let result_status: String = candidate_value(results, index, "outcome");
+        let rank: Int = candidate_rank(result_status);
+        let score: Int = attractor_dot.parse_nonnegative_integer(candidate_value(results, index, "score"));
+        let id: String = candidate_value(results, index, "id");
+        if rank > 0 and (selected_id == "" or id == selected_id)
+            and (rank > best_rank or (rank == best_rank and (score > best_score or (score == best_score and attractor_edge_selection.lexical_before(id, best_id))))) {
+            best_rank = rank;
+            best_score = score;
+            best_id = id;
+            best_status = result_status;
+        }
+    }
+    if best_id == "" {
+        if selected_id != "" {
+            return attractor_retry.failed_outcome("fan-in selected an unavailable branch " + selected_id);
+        }
+        return attractor_retry.failed_outcome("no successful parallel branch");
+    }
+    let suggested: Array<String> = [];
+    let mutable updates: Map<String, String> = [];
+    updates.set("parallel.fan_in.best_id", best_id);
+    updates.set("parallel.fan_in.best_outcome", best_status);
+    return Outcome(Success, "", "selected best parallel branch", "", suggested, updates);
+}
 
 // Fan-out execution: run an async handler invocation per node concurrently
 // and collect every outcome before returning. The previous STRATEGY.md

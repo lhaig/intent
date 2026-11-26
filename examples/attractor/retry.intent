@@ -2,6 +2,7 @@ module attractor_retry version "0.1.0";
 
 import "types.intent";
 import "handlers.intent";
+import "triage.intent";
 
 public function build_retry_policy(node_max_retries: Int, graph_default_max_retry: Int) returns RetryPolicy
     requires graph_default_max_retry >= 0
@@ -40,22 +41,49 @@ public function no_retry_policy() returns RetryPolicy
     return RetryPolicy(1, 0, 1.0, 0);
 }
 
-// Calculate delay in ms for a given retry attempt (1-indexed).
-// Uses integer doubling since Intent does not support Int*Float mixed arithmetic.
-// Exact for standard/aggressive policies (factor=2.0).
+public function stage_policy(node: NodeAttr) returns RetryPolicy {
+    if node.retry_policy == "none" {
+        return no_retry_policy();
+    }
+    let mutable policy: RetryPolicy = standard_policy();
+    if node.retry_policy == "aggressive" {
+        policy = aggressive_policy();
+    } else if node.retry_policy == "linear" {
+        policy = linear_policy();
+    } else if node.retry_policy == "patient" {
+        policy = patient_policy();
+    }
+    return RetryPolicy(node.max_retries + 1, policy.initial_delay_ms, policy.backoff_factor, policy.max_delay_ms);
+}
+
+// The built-in policies use integer multipliers.
 public function delay_for_attempt(attempt: Int, policy: RetryPolicy) returns Int
     requires attempt >= 1
     requires policy.max_attempts >= 1
     ensures result >= 0
     ensures result <= policy.max_delay_ms
 {
+    let mutable factor: Int = 2;
+    if policy.backoff_factor == 1.0 {
+        factor = 1;
+    } else if policy.backoff_factor == 3.0 {
+        factor = 3;
+    }
     let mutable delay: Int = policy.initial_delay_ms;
+    if delay >= policy.max_delay_ms {
+        return policy.max_delay_ms;
+    }
+    if factor == 1 or delay == 0 {
+        return delay;
+    }
     let mutable i: Int = 1;
     while i < attempt {
-        delay = delay * 2;
+        if delay > policy.max_delay_ms / factor {
+            return policy.max_delay_ms;
+        }
+        delay = delay * factor;
         i = i + 1;
     }
-    if delay > policy.max_delay_ms { delay = policy.max_delay_ms; }
     return delay;
 }
 
@@ -90,60 +118,106 @@ public function max_with_partial(allow_partial: Bool) returns StageStatus
 public function execute_handler(node: NodeAttr, context: PipelineContext) returns Result<Outcome, String>
     requires node.id != ""
 {
+    if node.node_type == "ci.triage" {
+        return attractor_triage.execute(context);
+    }
     let kind: HandlerKind = attractor_handlers.resolve_handler(node);
     return attractor_handlers.dispatch_handler(kind, node, context);
 }
 
-// Execute a node with retry logic per Attractor spec Section 3.5.
-// Retries on retriable failures up to policy.max_attempts times.
-// Returns Ok(Outcome) with the final outcome (success or fail).
-public function execute_with_retry(node: NodeAttr, context: PipelineContext, policy: RetryPolicy) returns Result<Outcome, String>
+public entity StageExecution {
+    field outcome: Outcome;
+    field attempts: Int;
+
+    constructor(outcome: Outcome, attempts: Int) {
+        self.outcome = outcome;
+        self.attempts = attempts;
+    }
+}
+
+public function failed_outcome(reason: String) returns Outcome {
+    let suggested: Array<String> = [];
+    let updates: Map<String, String> = [];
+    return Outcome(Fail, "", "", reason, suggested, updates);
+}
+
+public function attempt_outcome(node: NodeAttr, context: PipelineContext) returns Outcome {
+    let response: Result<Outcome, String> = execute_handler(node, context);
+    return finalize_handler_result(response);
+}
+
+public function finalize_handler_result(response: Result<Outcome, String>) returns Outcome {
+    return match response {
+        Ok(outcome) => outcome,
+        Err(message) => classify_failure(message),
+    };
+}
+
+public function classify_failure(message: String) returns Outcome {
+    let mutable outcome: Outcome = failed_outcome(message);
+    if message.contains("HTTP request failed:") or message.contains("provider transient error:") {
+        outcome.status = Retry;
+    }
+    return outcome;
+}
+
+public function exhausted_outcome(outcome: Outcome, allow_partial: Bool) returns Outcome {
+    let mutable final_outcome: Outcome = outcome;
+    if allow_partial {
+        final_outcome.status = PartialSuccess;
+        final_outcome.notes = "retries exhausted, partial accepted";
+    } else {
+        final_outcome.status = Fail;
+        let reason: String = final_outcome.failure_reason;
+        if reason == "" {
+            final_outcome.failure_reason = "max retries exceeded";
+        } else {
+            final_outcome.failure_reason = "max retries exceeded: " + reason;
+        }
+    }
+    return final_outcome;
+}
+
+// Execute a node with a bounded number of attempts. Keep the attempt count
+// with the final outcome for checkpointing and diagnostics.
+public function execute_stage(node: NodeAttr, context: PipelineContext, policy: RetryPolicy) returns StageExecution
     requires policy.max_attempts >= 1
 {
-    let mutable last_outcome_status: StageStatus = Fail;
-    for attempt in 1..policy.max_attempts + 1 {
-        let handler_result: Result<Outcome, String> = execute_handler(node, context);
-
-        // Check if handler itself errored (not a retriable failure, an actual error)
-        let is_error: Bool = handler_result.is_err();
-        if is_error {
-            // Handler crashed -- if attempts remain, retry; otherwise return fail
+    for offset in 0..policy.max_attempts {
+        let attempt: Int = offset + 1;
+        let outcome: Outcome = attempt_outcome(node, context);
+        if outcome.is_retriable() {
             if attempt < policy.max_attempts {
                 continue;
             }
-            let mutable fail_ids: Array<String> = [];
-            let mutable fail_updates: Map<String, String> = [];
-            return Ok(Outcome(Fail, "", "all attempts exhausted", "handler error", fail_ids, fail_updates));
+            return StageExecution(exhausted_outcome(outcome, node.allow_partial), attempt);
         }
-
-        // Extract the outcome from Ok result
-        let mutable empty_ids: Array<String> = [];
-        let mutable empty_updates: Map<String, String> = [];
-        let outcome: Outcome = match handler_result {
-            Ok(o) => o,
-            Err(e) => Outcome(Fail, "", "", e, empty_ids, empty_updates),
-        };
-
-        // If success, return immediately
-        if outcome.is_success() {
-            return Ok(outcome);
-        }
-
-        // If retriable and attempts remain, continue to next attempt
-        last_outcome_status = outcome.status;
-        let can_retry: Bool = is_retriable(last_outcome_status, attempt, policy.max_attempts);
-        if can_retry {
-            continue;
-        }
-
-        // Non-retriable failure or final attempt
-        return Ok(outcome);
+        return StageExecution(outcome, attempt);
     }
+    return StageExecution(failed_outcome("no attempts ran"), 0);
+}
 
-    // All attempts exhausted
-    let mutable final_ids: Array<String> = [];
-    let mutable final_updates: Map<String, String> = [];
-    return Ok(Outcome(Fail, "", "all retry attempts exhausted", "", final_ids, final_updates));
+// Preserve the original API for the example entry points.
+public function execute_with_retry(node: NodeAttr, context: PipelineContext, policy: RetryPolicy) returns Result<Outcome, String>
+    requires policy.max_attempts >= 1
+{
+    let execution: StageExecution = execute_stage(node, context, policy);
+    return Ok(execution.outcome);
+}
+
+test "permanent configuration failures are returned without retrying" {
+    let node: NodeAttr = NodeAttr("triage", "Triage", "box", "", "", 2, false, "", 0);
+    let values: Map<String, String> = [];
+    let execution: StageExecution = execute_stage(node, PipelineContext(values), build_retry_policy(2, 0));
+    assert_eq(execution.attempts, 1);
+    assert(not execution.outcome.is_success());
+    assert(execution.outcome.failure_reason.contains("requires a prompt"));
+}
+
+test "retry delays use the configured preset and stop at the cap" {
+    assert_eq(delay_for_attempt(3, linear_policy()), 500);
+    assert_eq(delay_for_attempt(3, patient_policy()), 18000);
+    assert_eq(delay_for_attempt(9223372036854775806, standard_policy()), 60000);
 }
 
 intent "Retry policy correctness" {

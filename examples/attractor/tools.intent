@@ -1,0 +1,58 @@
+module attractor_tools version "0.1.0";
+
+import "types.intent";
+import "retry.intent";
+import "storage.intent";
+
+extern function run_tool(command: String, timeout_ms: Int, stage_dir: String) returns Result<String, String>
+    from "attractor_native::run_tool";
+
+public function execute_tool(node: NodeAttr, stage_dir: String) returns Outcome {
+    let registered: Bool = node.handler_command != "";
+    let mutable command: String = node.tool_command;
+    if registered {
+        command = node.handler_command;
+    }
+    if command == "" {
+        return attractor_retry.failed_outcome("tool handler requires tool_command");
+    }
+    let response: Result<String, String> = run_tool(command, node.timeout_ms, stage_dir);
+    if response.is_err() {
+        let detail: String = match response {
+            Ok(_) => "",
+            Err(message) => message,
+        };
+        return attractor_retry.failed_outcome(detail);
+    }
+    let output: String = match response {
+        Ok(text) => text,
+        Err(_) => "",
+    };
+    let path: String = attractor_run_storage.status_path(stage_dir);
+    if stage_dir != "" and file_exists(path) {
+        return written_outcome(read_file(path));
+    }
+    if registered and output.trim() != "" {
+        let stdout_status: Result<String, String> = Ok(output);
+        return written_outcome(stdout_status);
+    }
+    if registered and not node.auto_status {
+        return attractor_retry.failed_outcome("registered handler did not provide a status");
+    }
+    let suggestions: Array<String> = [];
+    let mutable context_updates: Map<String, String> = [];
+    context_updates.set("tool.output", output);
+    return Outcome(Success, "", "tool completed", "", suggestions, context_updates);
+}
+
+function written_outcome(content: Result<String, String>) returns Outcome {
+    let text: String = match content {
+        Ok(value) => value,
+        Err(_) => "",
+    };
+    let parsed: Result<Outcome, String> = attractor_run_storage.parse_outcome(text);
+    return match parsed {
+        Ok(outcome) => outcome,
+        Err(message) => attractor_retry.failed_outcome(message),
+    };
+}

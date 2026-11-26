@@ -50,6 +50,7 @@ type Checker struct {
 	implOrigins  map[string]string // "Entity.Method" -> "Trait" for codegen
 	scope        *Scope
 	exprTypes    map[ast.Expression]*Type
+	closureCalls map[*ast.CallExpr]bool
 
 	// Context tracking
 	contractCtx     ContractContext
@@ -84,13 +85,14 @@ type FuncInfo struct {
 
 // CheckResult holds the results of type checking for use by later pipeline stages
 type CheckResult struct {
-	Diagnostics *diagnostic.Diagnostics
-	ExprTypes   map[ast.Expression]*Type
-	Entities    map[string]*EntityInfo
-	Enums       map[string]*EnumInfo
-	Traits      map[string]*TraitInfo
-	ImplOrigins map[string]string // "Entity.Method" -> "Trait"
-	Functions   map[string]*FuncInfo
+	Diagnostics  *diagnostic.Diagnostics
+	ExprTypes    map[ast.Expression]*Type
+	ClosureCalls map[*ast.CallExpr]bool
+	Entities     map[string]*EntityInfo
+	Enums        map[string]*EnumInfo
+	Traits       map[string]*TraitInfo
+	ImplOrigins  map[string]string // "Entity.Method" -> "Trait"
+	Functions    map[string]*FuncInfo
 }
 
 // CheckWithResult performs semantic analysis and returns results for downstream stages
@@ -108,6 +110,7 @@ func CheckWithResult(prog *ast.Program) *CheckResult {
 		contractCtx:  CtxNormal,
 		entityCtx:    nil,
 		exprTypes:    make(map[ast.Expression]*Type),
+		closureCalls: make(map[*ast.CallExpr]bool),
 	}
 
 	c.registerEnums()
@@ -122,13 +125,14 @@ func CheckWithResult(prog *ast.Program) *CheckResult {
 	c.verifyIntents()
 
 	return &CheckResult{
-		Diagnostics: c.diag,
-		ExprTypes:   c.exprTypes,
-		Entities:    c.entities,
-		Enums:       c.enums,
-		Traits:      c.traits,
-		ImplOrigins: c.implOrigins,
-		Functions:   c.functions,
+		Diagnostics:  c.diag,
+		ExprTypes:    c.exprTypes,
+		ClosureCalls: c.closureCalls,
+		Entities:     c.entities,
+		Enums:        c.enums,
+		Traits:       c.traits,
+		ImplOrigins:  c.implOrigins,
+		Functions:    c.functions,
 	}
 }
 
@@ -137,16 +141,8 @@ func Check(prog *ast.Program) *diagnostic.Diagnostics {
 	return CheckWithResult(prog).Diagnostics
 }
 
-// CheckAllResult holds results from multi-file type checking
-type CheckAllResult struct {
-	Diagnostics *diagnostic.Diagnostics
-	ExprTypes   map[ast.Expression]*Type
-	Entities    map[string]*EntityInfo
-	Enums       map[string]*EnumInfo
-	Traits      map[string]*TraitInfo
-	ImplOrigins map[string]string
-	Functions   map[string]*FuncInfo
-}
+// CheckAllResult holds the combined checking results for a multi-file project.
+type CheckAllResult = CheckResult
 
 // isFileInPackage checks if a file path belongs to a package directory.
 // When a resolved package directory is provided, the file must be directly
@@ -180,6 +176,7 @@ func CheckAll(registry map[string]*ast.Program, sortedPaths []string, packageDir
 
 	diag := diagnostic.New()
 	allExprTypes := make(map[ast.Expression]*Type)
+	allClosureCalls := make(map[*ast.CallExpr]bool)
 	allEntities := make(map[string]*EntityInfo)
 	allEnums := make(map[string]*EnumInfo)
 	allTraits := make(map[string]*TraitInfo)
@@ -373,6 +370,7 @@ func CheckAll(registry map[string]*ast.Program, sortedPaths []string, packageDir
 			scope:         NewScope(nil),
 			contractCtx:   CtxNormal,
 			exprTypes:     make(map[ast.Expression]*Type),
+			closureCalls:  make(map[*ast.CallExpr]bool),
 			moduleImports: moduleImports,
 			moduleFile:    filePath,
 		}
@@ -450,6 +448,9 @@ func CheckAll(registry map[string]*ast.Program, sortedPaths []string, packageDir
 		for expr, t := range c.exprTypes {
 			allExprTypes[expr] = t
 		}
+		for call := range c.closureCalls {
+			allClosureCalls[call] = true
+		}
 		for name, info := range c.entities {
 			allEntities[name] = info
 		}
@@ -468,13 +469,14 @@ func CheckAll(registry map[string]*ast.Program, sortedPaths []string, packageDir
 	}
 
 	return &CheckAllResult{
-		Diagnostics: diag,
-		ExprTypes:   allExprTypes,
-		Entities:    allEntities,
-		Enums:       allEnums,
-		Traits:      allTraits,
-		ImplOrigins: allImplOrigins,
-		Functions:   allFunctions,
+		Diagnostics:  diag,
+		ExprTypes:    allExprTypes,
+		ClosureCalls: allClosureCalls,
+		Entities:     allEntities,
+		Enums:        allEnums,
+		Traits:       allTraits,
+		ImplOrigins:  allImplOrigins,
+		Functions:    allFunctions,
 	}
 }
 
@@ -2063,6 +2065,7 @@ func (c *Checker) checkCallExpr(expr *ast.CallExpr, scope *Scope) *Type {
 
 	// Check if it's a variable with a function type (closure call)
 	if sym := scope.Resolve(expr.Function); sym != nil && sym.Type != nil && sym.Type.IsFunction {
+		c.closureCalls[expr] = true
 		fnType := sym.Type
 		if len(expr.Args) != len(fnType.FnParams) {
 			c.diag.Errorf(line, col, "function '%s' expects %d arguments, got %d",

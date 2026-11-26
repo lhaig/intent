@@ -1,0 +1,57 @@
+module attractor_transforms version "0.1.0";
+
+import "dot.intent";
+import "llm.intent";
+import "types.intent";
+
+public function expand_graph_goal(graph: PipelineGraph) returns PipelineGraph {
+    let mutable nodes: Array<NodeAttr> = [];
+    for index in 0..len(graph.nodes) {
+        let mutable node: NodeAttr = graph.nodes[index];
+        node.prompt = attractor_llm.expand_goal(node.prompt, graph.meta.pipeline_goal);
+        node.prompt_expanded = true;
+        nodes.push(node);
+    }
+    return PipelineGraph(graph.meta, nodes, graph.edges, graph.attributes);
+}
+
+public function apply_registered_transforms(graph: PipelineGraph, names: Array<String>, transform: Fn(String, PipelineGraph) -> PipelineGraph) returns PipelineGraph {
+    let mutable prepared: PipelineGraph = graph;
+    for transform_name in names {
+        prepared = transform(transform_name, prepared);
+    }
+    return prepared;
+}
+
+public function parse_and_expand(source: String) returns Result<PipelineGraph, String> {
+    let parsed: Result<PipelineGraph, String> = attractor_dot.parse_dot(source);
+    return match parsed {
+        Ok(graph) => Ok(expand_graph_goal(graph)),
+        Err(details) => Err(details),
+    };
+}
+
+function append_test_label(graph: PipelineGraph, suffix: String) returns PipelineGraph {
+    let mutable meta: GraphMeta = GraphMeta(graph.meta.pipeline_goal, graph.meta.label + suffix, graph.meta.default_max_retry, graph.meta.retry_target);
+    meta.fallback_retry_target = graph.meta.fallback_retry_target;
+    return PipelineGraph(meta, graph.nodes, graph.edges, graph.attributes);
+}
+
+test "Intent graph transforms run in order after goal expansion" {
+    let output: Result<PipelineGraph, String> = parse_and_expand("digraph " + '{'.to_string()
+        + " goal=\"fix $goal\"; start -> review -> end; review [prompt=\"Plan to $goal\"]; " + '}'.to_string());
+    assert(output.is_ok());
+    let empty_nodes: Array<NodeAttr> = [];
+    let empty_edges: Array<EdgeAttr> = [];
+    let empty_attributes: Map<String, String> = [];
+    let graph: PipelineGraph = match output {
+        Ok(parsed) => parsed,
+        Err(_) => PipelineGraph(GraphMeta("", "", 0, ""), empty_nodes, empty_edges, empty_attributes),
+    };
+    let registered: Array<String> = ["first", " second"];
+    let transformed: PipelineGraph = apply_registered_transforms(graph, registered,
+        |name: String, input: PipelineGraph| -> PipelineGraph => append_test_label(input, name));
+    assert_eq(transformed.nodes[1].prompt, "Plan to fix $goal");
+    assert(transformed.nodes[1].prompt_expanded);
+    assert_eq(transformed.meta.label, "first second");
+}

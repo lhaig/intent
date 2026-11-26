@@ -1,0 +1,710 @@
+module attractor_dot version "0.1.0";
+
+import "types.intent";
+import "styles.intent";
+
+public entity PipelineGraph {
+    field meta: GraphMeta;
+    field nodes: Array<NodeAttr>;
+    field edges: Array<EdgeAttr>;
+    field attributes: Map<String, String>;
+
+    constructor(meta: GraphMeta, nodes: Array<NodeAttr>, edges: Array<EdgeAttr>, attributes: Map<String, String>) {
+        self.meta = meta;
+        self.nodes = nodes;
+        self.edges = edges;
+        self.attributes = attributes;
+    }
+}
+
+// Token kinds distinguish quoted values from keywords and punctuation.
+entity DotToken {
+    field text: String;
+    field kind: String;
+    field line: Int;
+
+    constructor(text: String, kind: String, line: Int) {
+        self.text = text;
+        self.kind = kind;
+        self.line = line;
+    }
+}
+
+entity DotLexer {
+    field source: String;
+    field position: Int;
+    field line: Int;
+
+    constructor(source: String) {
+        self.source = source;
+        self.position = 0;
+        self.line = 1;
+    }
+
+    method skip_line() returns Void {
+        while self.position < len(self.source) and self.source[self.position] != '\n' {
+            self.position = self.position + 1;
+        }
+    }
+
+    method followed_by(character: Char) returns Bool {
+        return self.position + 1 < len(self.source) and self.source[self.position + 1] == character;
+    }
+
+    method quoted() returns DotToken {
+        let line: Int = self.line;
+        let mutable value: String = "";
+        self.position = self.position + 1;
+        while self.position < len(self.source) {
+            let character: Char = self.source[self.position];
+            self.position = self.position + 1;
+            if character == '"' {
+                return DotToken(value, "quoted", line);
+            }
+            if character == '\\' and self.position < len(self.source) {
+                let escaped: Char = self.source[self.position];
+                self.position = self.position + 1;
+                if escaped == '"' or escaped == '\\' {
+                    value = value + escaped.to_string();
+                } else if escaped == 'n' {
+                    value = value + "\n";
+                } else if escaped == 't' {
+                    value = value + "\t";
+                } else if escaped == 'r' {
+                    value = value + "\r";
+                } else if escaped == '\n' {
+                    self.line = self.line + 1;
+                } else {
+                    value = value + character.to_string() + escaped.to_string();
+                }
+            } else {
+                if character == '\n' {
+                    self.line = self.line + 1;
+                }
+                value = value + character.to_string();
+            }
+        }
+        return DotToken("unterminated quoted value", "error", line);
+    }
+
+    method next() returns DotToken {
+        while self.position < len(self.source) {
+            let character: Char = self.source[self.position];
+            if character.is_whitespace() {
+                if character == '\n' {
+                    self.line = self.line + 1;
+                }
+                self.position = self.position + 1;
+                continue;
+            }
+            if character == '#' or (character == '/' and self.followed_by('/')) {
+                self.skip_line();
+                continue;
+            }
+            if character == '/' and self.followed_by('*') {
+                let line: Int = self.line;
+                self.position = self.position + 2;
+                while self.position < len(self.source) {
+                    if self.source[self.position] == '*' and self.followed_by('/') {
+                        break;
+                    }
+                    if self.source[self.position] == '\n' {
+                        self.line = self.line + 1;
+                    }
+                    self.position = self.position + 1;
+                }
+                if self.position == len(self.source) {
+                    return DotToken("unterminated comment", "error", line);
+                }
+                self.position = self.position + 2;
+                continue;
+            }
+            if character == '"' {
+                return self.quoted();
+            }
+            if character == '-' and self.followed_by('>') {
+                self.position = self.position + 2;
+                return DotToken("->", "symbol", self.line);
+            }
+            if character == '{' or character == '}' or character == '[' or character == ']' or character == '=' or character == ';' or character == ',' {
+                self.position = self.position + 1;
+                return DotToken(character.to_string(), "symbol", self.line);
+            }
+            if dot_word_char(character) {
+                let start: Int = self.position;
+                while self.position < len(self.source) and dot_word_char(self.source[self.position]) {
+                    self.position = self.position + 1;
+                }
+                return DotToken(self.source[start..self.position], "word", self.line);
+            }
+            return DotToken("unexpected character " + character.to_string(), "error", self.line);
+        }
+        return DotToken("", "end", self.line);
+    }
+}
+
+function dot_word_char(character: Char) returns Bool {
+    return character.is_alpha() or character.is_digit() or character == '_' or character == '.';
+}
+
+entity DotNode {
+    field id: String;
+    field attributes: Map<String, String>;
+
+    constructor(id: String, attributes: Map<String, String>) {
+        self.id = id;
+        self.attributes = attributes;
+    }
+}
+
+entity DotParser {
+    field lexer: DotLexer;
+    field current: DotToken;
+    field error: String;
+    field graph_attributes: Map<String, String>;
+    field node_defaults: Map<String, String>;
+    field edge_defaults: Map<String, String>;
+    field scope_members: Array<String>;
+    field scope_depth: Int;
+    field definitions: Array<DotNode>;
+    field edges: Array<EdgeAttr>;
+
+    constructor(lexer: DotLexer, current: DotToken) {
+        self.current = current;
+        self.lexer = lexer;
+        self.error = "";
+        self.graph_attributes = [];
+        self.node_defaults = [];
+        self.edge_defaults = [];
+        self.scope_members = [];
+        self.scope_depth = 0;
+        self.definitions = [];
+        self.edges = [];
+    }
+
+    method advance() returns Void {
+        self.current = self.lexer.next();
+    }
+
+    method is_symbol(symbol: String) returns Bool {
+        return self.current.kind == "symbol" and self.current.text == symbol;
+    }
+
+    method accept(symbol: String) returns Bool {
+        if not self.is_symbol(symbol) {
+            return false;
+        }
+        self.advance();
+        return true;
+    }
+
+    method report(message: String) returns Void {
+        if self.error == "" {
+            let mutable detail: String = message;
+            if self.current.kind == "error" {
+                detail = self.current.text;
+            }
+            self.error = "DOT line " + self.current.line.to_string() + ": " + detail;
+        }
+    }
+
+    method expect(symbol: String) returns Void {
+        if not self.accept(symbol) {
+            self.report("expected " + symbol);
+        }
+    }
+
+    method value() returns String {
+        if self.current.kind != "word" and self.current.kind != "quoted" {
+            self.report("expected an identifier or value");
+            return "";
+        }
+        let text: String = self.current.text;
+        self.advance();
+        return text;
+    }
+
+    method attributes(defaults: Map<String, String>) returns Map<String, String> {
+        let mutable attributes: Map<String, String> = copy_attributes(defaults);
+        while self.accept("[") {
+            while not self.is_symbol("]") and self.error == "" {
+                let name: String = self.value();
+                self.expect("=");
+                let value: String = self.value();
+                attributes.set(name, value);
+                if not self.accept(",") {
+                    let separator: Bool = self.accept(";");
+                }
+            }
+            self.expect("]");
+        }
+        return attributes;
+    }
+
+    method add_node(id: String, attributes: Map<String, String>) returns Void {
+        if self.scope_depth > 0 {
+            self.scope_members.push(id[0..len(id)]);
+        }
+        let mutable index: Int = 0;
+        while index < len(self.definitions) {
+            if self.definitions[index].id == id {
+                let merged: Map<String, String> = merge_attributes(self.definitions[index].attributes, attributes);
+                self.definitions[index] = DotNode(id, merged);
+                return;
+            }
+            index = index + 1;
+        }
+        self.definitions.push(DotNode(id, merge_attributes(self.node_defaults, attributes)));
+    }
+
+    method add_edges(from: String) returns Void {
+        let mutable chain: Array<String> = [from];
+        while self.error == "" {
+            chain.push(self.value());
+            if not self.accept("->") {
+                break;
+            }
+        }
+        let attributes: Map<String, String> = self.attributes(self.edge_defaults);
+        let weight: Int = parse_nonnegative_integer(attributes.get("weight", "0"));
+        let restart: String = attributes.get("loop_restart", "false");
+        if weight < 0 {
+            self.report("edge weight must be a non-negative integer");
+            return;
+        }
+        if not boolean_value(restart) {
+            self.report("loop_restart must be true or false");
+            return;
+        }
+        let mutable index: Int = 0;
+        while index + 1 < len(chain) and self.error == "" {
+            if chain[index] == chain[index + 1] {
+                self.report("an edge cannot link a node to itself");
+                return;
+            }
+            let empty: Map<String, String> = [];
+            self.add_node(chain[index], empty);
+            self.add_node(chain[index + 1], empty);
+            let raw_condition: String = attributes.get("condition", "");
+            let condition: String = raw_condition.trim();
+            self.edges.push(EdgeAttr(chain[index], chain[index + 1], attributes.get("label", ""), condition, weight, restart == "true"));
+            index = index + 1;
+        }
+    }
+
+    method subgraph() returns Void {
+        if self.current.kind == "word" and self.current.text == "subgraph" {
+            self.advance();
+            if not self.is_symbol('{'.to_string()) {
+                let name: String = self.value();
+            }
+        }
+        let graph_attributes: Map<String, String> = copy_attributes(self.graph_attributes);
+        let node_defaults: Map<String, String> = self.node_defaults;
+        let edge_defaults: Map<String, String> = self.edge_defaults;
+        let outer_members: Array<String> = self.scope_members;
+        self.scope_members = [];
+        self.scope_depth = self.scope_depth + 1;
+        self.graph_attributes = [];
+        self.group();
+        let class_name: String = label_class(self.graph_attributes.get("label", ""));
+        let members: Array<String> = self.scope_members;
+        self.scope_depth = self.scope_depth - 1;
+        self.scope_members = outer_members;
+        for index in 0..len(members) {
+            let id: String = members[index];
+            if class_name != "" {
+                self.append_class(id, class_name);
+            }
+            if self.scope_depth > 0 {
+                self.scope_members.push(id);
+            }
+        }
+        self.graph_attributes = graph_attributes;
+        self.node_defaults = node_defaults;
+        self.edge_defaults = edge_defaults;
+    }
+
+    method append_class(id: String, name: String) returns Void {
+        for index in 0..len(self.definitions) {
+            let definition: DotNode = self.definitions[index];
+            if definition.id == id {
+                let mutable attributes: Map<String, String> = definition.attributes;
+                let classes: String = attributes.get("class", "");
+                let entries: Array<String> = classes.split(",");
+                for existing in entries {
+                    if existing.trim() == name {
+                        return;
+                    }
+                }
+                let mutable joined: String = name[0..len(name)];
+                if classes != "" {
+                    joined = classes + "," + name;
+                }
+                attributes.set("class", joined);
+                self.definitions[index] = DotNode(id, attributes);
+                return;
+            }
+        }
+    }
+
+    method group() returns Void {
+        let open: String = '{'.to_string();
+        let close: String = '}'.to_string();
+        self.expect(open);
+        while not self.is_symbol(close) and self.error == "" {
+            if self.is_symbol(open) or (self.current.kind == "word" and self.current.text == "subgraph") {
+                self.subgraph();
+            } else if not self.accept(";") {
+                self.statement();
+            }
+        }
+        self.expect(close);
+    }
+
+    method statement() returns Void {
+        let keyword: Bool = self.current.kind == "word";
+        let id: String = self.value();
+        if self.error != "" {
+            return;
+        }
+        if keyword and self.is_symbol("[") {
+            if id == "graph" {
+                self.graph_attributes = self.attributes(self.graph_attributes);
+                return;
+            }
+            if id == "node" {
+                self.node_defaults = self.attributes(self.node_defaults);
+                return;
+            }
+            if id == "edge" {
+                self.edge_defaults = self.attributes(self.edge_defaults);
+                return;
+            }
+        }
+        if self.accept("=") {
+            let attribute_value: String = self.value();
+            self.graph_attributes.set(id, attribute_value);
+        } else if self.accept("->") {
+            self.add_edges(id);
+        } else {
+            let empty: Map<String, String> = [];
+            let attributes: Map<String, String> = self.attributes(empty);
+            self.add_node(id, attributes);
+        }
+    }
+
+    method graph() returns Result<PipelineGraph, String> {
+        if self.current.kind == "word" and self.current.text == "strict" {
+            self.advance();
+        }
+        if self.current.kind != "word" or self.current.text != "digraph" {
+            self.report("expected digraph");
+            return graph_error(self.error);
+        }
+        self.advance();
+        if not self.is_symbol('{'.to_string()) {
+            let name: String = self.value();
+        }
+        self.group();
+        if self.current.kind != "end" {
+            self.report("expected end of graph");
+        }
+        if self.error != "" {
+            return graph_error(self.error);
+        }
+        return self.model();
+    }
+
+    method model() returns Result<PipelineGraph, String> {
+        let retries: Int = parse_nonnegative_integer(self.graph_attributes.get("default_max_retries", self.graph_attributes.get("default_max_retry", "0")));
+        if retries < 0 or retries == 9223372036854775807 {
+            return graph_error("default_max_retries must be a non-negative integer with room for the initial attempt");
+        }
+        let mutable meta: GraphMeta = GraphMeta(self.graph_attributes.get("goal", ""), self.graph_attributes.get("label", ""), retries, self.graph_attributes.get("retry_target", ""));
+        meta.fallback_retry_target = self.graph_attributes.get("fallback_retry_target", "");
+        let mutable nodes: Array<NodeAttr> = [];
+        let shaped_start: Bool = self.has_shape("Mdiamond");
+        let shaped_exit: Bool = self.has_shape("Msquare");
+        let stylesheet: String = self.graph_attributes.get("model_stylesheet", "");
+        let rules_result: Result<Array<StyleRule>, String> = attractor_styles.parse_stylesheet(stylesheet);
+        if rules_result.is_err() {
+            let detail: String = match rules_result {
+                Ok(_) => "",
+                Err(message) => message,
+            };
+            return graph_error(detail);
+        }
+        let no_rules: Array<StyleRule> = [];
+        let rules: Array<StyleRule> = match rules_result {
+            Ok(parsed) => parsed,
+            Err(_) => no_rules,
+        };
+        let mutable index: Int = 0;
+        while index < len(self.definitions) {
+            let definition: DotNode = self.definitions[index];
+            let attributes: Map<String, String> = definition.attributes;
+            let id: String = definition.id;
+            let node_retries: Int = parse_nonnegative_integer(attributes.get("max_retries", retries.to_string()));
+            let timeout: Int = parse_nonnegative_integer(attributes.get("timeout_seconds", "0"));
+            let duration: String = attributes.get("timeout", timeout.to_string() + "s");
+            let timeout_ms: Int = parse_duration_ms(duration);
+            let gate: String = attributes.get("goal_gate", "false");
+            let jitter: String = attributes.get("retry_jitter", "true");
+            let allow_partial: String = attributes.get("allow_partial", "false");
+            let auto_status: String = attributes.get("auto_status", "false");
+            let policy: String = attributes.get("retry_policy", "standard");
+            let join_policy: String = attributes.get("join_policy", "wait_all");
+            if id == "" {
+                return graph_error("node IDs must not be empty");
+            }
+            if node_retries < 0 or node_retries == 9223372036854775807 or timeout < 0 or timeout_ms < 0 {
+                return graph_error("invalid retry count or timeout for node " + id);
+            }
+            if not boolean_value(gate) {
+                return graph_error("goal_gate must be true or false for node " + id);
+            }
+            if not boolean_value(jitter) or not boolean_value(allow_partial) or not boolean_value(auto_status) {
+                return graph_error("retry_jitter, allow_partial, and auto_status must be true or false for node " + id);
+            }
+            if policy != "standard" and policy != "none" and policy != "aggressive" and policy != "linear" and policy != "patient" {
+                return graph_error("unknown retry_policy for node " + id + ": " + policy);
+            }
+            if join_policy != "wait_all" and join_policy != "first_success" {
+                return graph_error("unknown join_policy for node " + id + ": " + join_policy);
+            }
+            let mutable shape: String = attributes.get("shape", "box");
+            if not shaped_start and (id == "start" or id == "Start") {
+                shape = "Mdiamond";
+            }
+            if not shaped_exit and (id == "exit" or id == "end") {
+                shape = "Msquare";
+            }
+            let model: String = attractor_styles.model_property("llm_model", id, shape, attributes, self.graph_attributes, rules);
+            let provider: String = attractor_styles.model_property("llm_provider", id, shape, attributes, self.graph_attributes, rules);
+            let effort: String = attractor_styles.model_property("reasoning_effort", id, shape, attributes, self.graph_attributes, rules);
+            let prompt: String = attributes.get("prompt", "");
+            let mutable node: NodeAttr = NodeAttr(id, attributes.get("label", id), shape, attributes.get("type", ""), prompt, node_retries, gate == "true", attributes.get("retry_target", ""), timeout);
+            node.fallback_retry_target = attributes.get("fallback_retry_target", "");
+            node.retry_policy = policy;
+            node.retry_jitter = jitter == "true";
+            node.allow_partial = allow_partial == "true";
+            node.timeout_ms = timeout_ms;
+            node.tool_command = attributes.get("tool_command", "");
+            node.handler_command = self.graph_attributes.get("handler." + node.node_type, "");
+            node.auto_status = auto_status == "true";
+            node.human_default_choice = attributes.get("human.default_choice", "");
+            node.join_policy = join_policy;
+            node.llm_model = model;
+            node.llm_provider = provider;
+            node.reasoning_effort = effort;
+            if node.prompt == "" and node.handler_command == "" and attractor_types.resolved_handler_type(node) == "codergen" {
+                node.prompt = attributes.get("label", "");
+            }
+            node.attributes = attributes;
+            nodes.push(node);
+            index = index + 1;
+        }
+        let attributes: Map<String, String> = self.graph_attributes;
+        let output: Result<PipelineGraph, String> = Ok(PipelineGraph(meta, nodes, self.edges, attributes));
+        return output;
+    }
+
+    method has_shape(shape: String) returns Bool {
+        let mutable index: Int = 0;
+        while index < len(self.definitions) {
+            if self.definitions[index].attributes.get("shape", "") == shape {
+                return true;
+            }
+            index = index + 1;
+        }
+        return false;
+    }
+}
+
+function graph_error(message: String) returns Result<PipelineGraph, String> {
+    return Err(message);
+}
+
+function boolean_value(value: String) returns Bool {
+    return value == "true" or value == "false";
+}
+
+function label_class(label: String) returns String {
+    let text: String = label.to_lowercase();
+    let mutable name: String = "";
+    for index in 0..len(text) {
+        let character: Char = text[index];
+        let point: Int = character.to_codepoint();
+        if character.is_whitespace() {
+            name = name + "-";
+        } else if character == '-' or (point >= 97 and point <= 122) or (point >= 48 and point <= 57) {
+            name = name + character.to_string();
+        }
+    }
+    return name;
+}
+
+public function parse_duration_ms(value: String) returns Int {
+    let mutable length: Int = len(value);
+    let mutable factor: Int = 1000;
+    if length >= 2 and value[length - 2..length] == "ms" {
+        factor = 1;
+        length = length - 2;
+    } else if length >= 1 {
+        let suffix: Char = value[length - 1];
+        if suffix == 's' or suffix == 'm' or suffix == 'h' {
+            length = length - 1;
+            if suffix == 'm' {
+                factor = 60000;
+            }
+            if suffix == 'h' {
+                factor = 3600000;
+            }
+        }
+    }
+    let amount: Int = parse_nonnegative_integer(value[0..length]);
+    if amount < 0 or amount > 9223372036854775807 / factor {
+        return -1;
+    }
+    return amount * factor;
+}
+
+public function parse_nonnegative_integer(value: String) returns Int {
+    if value == "" {
+        return -1;
+    }
+    let mutable number: Int = 0;
+    let mutable index: Int = 0;
+    while index < len(value) {
+        let digit: Int = value[index].to_codepoint() - 48;
+        if digit < 0 or digit > 9 or number > (9223372036854775807 - digit) / 10 {
+            return -1;
+        }
+        number = number * 10 + digit;
+        index = index + 1;
+    }
+    return number;
+}
+
+function merge_attributes(defaults: Map<String, String>, updates: Map<String, String>) returns Map<String, String> {
+    let mutable attributes: Map<String, String> = copy_attributes(defaults);
+    let names: Array<String> = updates.keys();
+    let mutable index: Int = 0;
+    while index < len(names) {
+        let name: String = names[index];
+        let value: String = updates.get(name, "");
+        attributes.set(name, value);
+        index = index + 1;
+    }
+    return attributes;
+}
+
+function copy_attributes(source: Map<String, String>) returns Map<String, String> {
+    let mutable attributes: Map<String, String> = [];
+    let names: Array<String> = source.keys();
+    let mutable index: Int = 0;
+    while index < len(names) {
+        let name: String = names[index];
+        let value: String = source.get(name, "");
+        attributes.set(name, value);
+        index = index + 1;
+    }
+    return attributes;
+}
+
+public function parse_dot(source: String) returns Result<PipelineGraph, String> {
+    let mutable lexer: DotLexer = DotLexer(source);
+    let first: DotToken = lexer.next();
+    let mutable parser: DotParser = DotParser(lexer, first);
+    return parser.graph();
+}
+
+test "DOT defaults and chained edges build a graph" {
+    let source: String = "digraph CI " + '{'.to_string()
+        + "\ngraph [goal=\"Report failures\", default_max_retries=2];"
+        + "\nnode [shape=box]; edge [weight=3]; start [shape=Mdiamond];"
+        + "\ninspect [prompt=\"Look at // and /* as text\"];"
+        + "\nreport [max_retries=0]; done [shape=Msquare];"
+        + "\n// Expand a chained edge declaration."
+        + "\nstart -> inspect -> report -> done;" + '}'.to_string();
+    let parsed: Result<PipelineGraph, String> = parse_dot(source);
+    assert(parsed.is_ok());
+    let graph: PipelineGraph = match parsed {
+        Ok(value) => value,
+        Err(_) => empty_graph(),
+    };
+    assert_eq(graph.meta.pipeline_goal, "Report failures");
+    assert_eq(len(graph.nodes), 4);
+    assert_eq(graph.nodes[1].prompt, "Look at // and /* as text");
+    assert_eq(graph.nodes[1].max_retries, 2);
+    assert_eq(graph.nodes[2].max_retries, 0);
+    assert_eq(len(graph.edges), 3);
+    assert_eq(graph.edges[1].from_node, "inspect");
+    assert_eq(graph.edges[1].to_node, "report");
+    assert_eq(graph.edges[1].weight, 3);
+}
+
+test "DOT reports the source line for malformed attributes" {
+    let source: String = "digraph CI " + '{'.to_string() + "\nstart [shape Mdiamond];\n" + '}'.to_string();
+    let parsed: Result<PipelineGraph, String> = parse_dot(source);
+    assert(parsed.is_err());
+    let message: String = match parsed {
+        Ok(_) => "",
+        Err(details) => details,
+    };
+    assert(message.starts_with("DOT line 2:"));
+}
+
+function empty_graph() returns PipelineGraph {
+    let nodes: Array<NodeAttr> = [];
+    let edges: Array<EdgeAttr> = [];
+    let attributes: Map<String, String> = [];
+    return PipelineGraph(GraphMeta("", "", 0, ""), nodes, edges, attributes);
+}
+
+test "subgraphs flatten with scoped defaults and implicit nodes" {
+    let open: String = '{'.to_string();
+    let close: String = '}'.to_string();
+    let source: String = "digraph CI " + open + " goal=outer; node [label=outer];"
+        + " model_stylesheet=\".work-items " + open + " llm_model: scoped; " + close + "\";"
+        + " subgraph cluster_work " + open + " goal=inner; node [label=inner]; work; label=\"Work Items!\"; " + close
+        + " start -> work -> end; " + close;
+    let parsed: Result<PipelineGraph, String> = parse_dot(source);
+    assert(parsed.is_ok());
+    let graph: PipelineGraph = match parsed {
+        Ok(value) => value,
+        Err(_) => empty_graph(),
+    };
+    assert_eq(len(graph.nodes), 3);
+    assert_eq(graph.meta.pipeline_goal, "outer");
+    assert_eq(graph.nodes[0].label, "inner");
+    assert_eq(graph.nodes[0].llm_model, "scoped");
+    assert_eq(graph.nodes[1].label, "outer");
+    assert(graph.nodes[1].is_start());
+    assert(graph.nodes[2].is_exit());
+}
+
+test "stylesheets apply ID class shape and universal rules with explicit precedence" {
+    let open: String = '{'.to_string();
+    let close: String = '}'.to_string();
+    let sheet: String = "* " + open + " llm_model: base; " + close
+        + " box " + open + " llm_model: shape; " + close
+        + " .fast " + open + " llm_model: class-model; " + close
+        + " #review " + open + " llm_model: review-model; reasoning_effort: high; " + close;
+    let source: String = "digraph Models " + open + " model_stylesheet=\"" + sheet
+        + "\"; start; plain [shape=box]; plan [class=fast]; review [class=fast];"
+        + " explicit [class=fast, llm_model=custom]; end; " + close;
+    let parsed: Result<PipelineGraph, String> = parse_dot(source);
+    assert(parsed.is_ok());
+    let graph: PipelineGraph = match parsed {
+        Ok(value) => value,
+        Err(_) => empty_graph(),
+    };
+    assert_eq(graph.nodes[0].llm_model, "base");
+    assert_eq(graph.nodes[1].llm_model, "shape");
+    assert_eq(graph.nodes[2].llm_model, "class-model");
+    assert_eq(graph.nodes[3].llm_model, "review-model");
+    assert_eq(graph.nodes[3].reasoning_effort, "high");
+    assert_eq(graph.nodes[4].llm_model, "custom");
+}

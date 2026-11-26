@@ -269,6 +269,8 @@ make lint-examples
 
 ## Documentation
 
+- [Build with Intent and Attractor](docs/BUILDING-WITH-INTENT.md) — compile a contract-checked program and follow a requirement through to a tested patch
+- [Attractor CLI guide](examples/attractor/README.md) — run, inspect, and resume DOT pipelines
 - [Design Document](docs/DESIGN.md) — full language specification
 - [INTENT.md](INTENT.md) — guide for writing `.intent` programs (intended audience: AI assistants)
 - [Grammar](docs/grammar.ebnf) — formal EBNF grammar
@@ -277,3 +279,7 @@ make lint-examples
 - [Architectural Decisions](docs/decisions/README.md) — index of ADRs
 - [Reproduction Guide](docs/REPRODUCE.md) — reproduce the compiler with your own AI assistant
 - [Agent Instructions](AGENTS.md) — multi-agent workflow and orchestration guidelines
+
+## License
+
+Intent is released under the [Apache License 2.0](LICENSE).

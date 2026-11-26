@@ -63,6 +63,8 @@ public entity Outcome {
     field failure_reason: String;
     field suggested_next_ids: Array<String>;
     field context_updates: Map<String, String>;
+    field response_text: Option<String>;
+    field join_node: String;
 
     constructor(status: StageStatus, preferred_label: String, notes: String, failure_reason: String, suggested_next_ids: Array<String>, context_updates: Map<String, String>)
         requires true
@@ -73,6 +75,8 @@ public entity Outcome {
         self.failure_reason = failure_reason;
         self.suggested_next_ids = suggested_next_ids;
         self.context_updates = context_updates;
+        self.response_text = None;
+        self.join_node = "";
     }
 
     method is_success() returns Bool
@@ -109,10 +113,25 @@ public entity NodeAttr {
     field shape: String;
     field node_type: String;
     field prompt: String;
+    field prompt_expanded: Bool;
     field max_retries: Int;
     field goal_gate: Bool;
     field retry_target: String;
+    field fallback_retry_target: String;
+    field retry_policy: String;
+    field retry_jitter: Bool;
+    field allow_partial: Bool;
     field timeout_seconds: Int;
+    field timeout_ms: Int;
+    field tool_command: String;
+    field handler_command: String;
+    field auto_status: Bool;
+    field human_default_choice: String;
+    field join_policy: String;
+    field llm_model: String;
+    field llm_provider: String;
+    field reasoning_effort: String;
+    field attributes: Map<String, String>;
 
     invariant self.max_retries >= 0;
     invariant self.timeout_seconds >= 0;
@@ -126,10 +145,25 @@ public entity NodeAttr {
         self.shape = shape;
         self.node_type = node_type;
         self.prompt = prompt;
+        self.prompt_expanded = false;
         self.max_retries = max_retries;
         self.goal_gate = goal_gate;
         self.retry_target = retry_target;
+        self.fallback_retry_target = "";
+        self.retry_policy = "standard";
+        self.retry_jitter = true;
+        self.allow_partial = false;
         self.timeout_seconds = timeout_seconds;
+        self.timeout_ms = 0;
+        self.tool_command = "";
+        self.handler_command = "";
+        self.auto_status = false;
+        self.human_default_choice = "";
+        self.join_policy = "wait_all";
+        self.llm_model = "";
+        self.llm_provider = "";
+        self.reasoning_effort = "";
+        self.attributes = [];
     }
 
     method is_start() returns Bool
@@ -161,6 +195,46 @@ public entity NodeAttr {
     {
         return self.shape == "hexagon";
     }
+}
+
+public function known_handler_type(kind: String) returns Bool {
+    return kind == "start" or kind == "exit" or kind == "codergen" or kind == "codegen"
+        or kind == "conditional" or kind == "tool" or kind == "wait.human" or kind == "parallel"
+        or kind == "parallel.fan_in" or kind == "stack.manager_loop" or kind == "ci.triage";
+}
+
+public function resolved_handler_type(node: NodeAttr) returns String {
+    if node.is_start() {
+        return "start";
+    }
+    if node.is_exit() {
+        return "exit";
+    }
+    if node.node_type == "codegen" {
+        return "codergen";
+    }
+    if known_handler_type(node.node_type) or node.handler_command != "" {
+        return node.node_type;
+    }
+    if node.is_decision() {
+        return "conditional";
+    }
+    if node.is_human_gate() {
+        return "wait.human";
+    }
+    if node.is_parallel() {
+        return "parallel";
+    }
+    if node.shape == "tripleoctagon" {
+        return "parallel.fan_in";
+    }
+    if node.shape == "parallelogram" {
+        return "tool";
+    }
+    if node.shape == "house" {
+        return "stack.manager_loop";
+    }
+    return "codergen";
 }
 
 // EdgeAttr holds the attributes of a directed edge in the Attractor pipeline graph.
@@ -233,6 +307,8 @@ public entity Diagnostic {
     field severity: Severity;
     field message: String;
     field node_id: String;
+    field edge_from: String;
+    field edge_to: String;
 
     constructor(rule: String, severity: Severity, message: String, node_id: String)
         requires true
@@ -241,6 +317,8 @@ public entity Diagnostic {
         self.severity = severity;
         self.message = message;
         self.node_id = node_id;
+        self.edge_from = "";
+        self.edge_to = "";
     }
 }
 
@@ -252,6 +330,7 @@ public entity GraphMeta {
     field label: String;
     field default_max_retry: Int;
     field retry_target: String;
+    field fallback_retry_target: String;
 
     invariant self.default_max_retry >= 0;
 
@@ -262,6 +341,7 @@ public entity GraphMeta {
         self.label = label;
         self.default_max_retry = default_max_retry;
         self.retry_target = retry_target;
+        self.fallback_retry_target = "";
     }
 }
 

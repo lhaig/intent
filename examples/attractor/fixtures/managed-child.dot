@@ -1,0 +1,4 @@
+digraph Child {
+    work [type=conditional];
+    start -> work -> end;
+}

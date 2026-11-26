@@ -1906,10 +1906,11 @@ public function lower_expr(e: Expr, scope: LowerScope) returns IrExpr {
         let mutable li: Int = 0;
         while li < len(e.lambda_params) {
             let lp: Param = e.lambda_params[li];
-            lparams.push(IrParam(lp.name, compiler_ir.ir_parse_type(lp.type_name)));
+            let param_type: IrType = compiler_ir.ir_parse_type(lp.type_name);
+            lparams.push(IrParam(lp.name, mangle_ir_type(param_type, scope.type_names, scope.type_prefixes)));
             li = li + 1;
         }
-        let ret_type: IrType = compiler_ir.ir_parse_type(e.str_value);
+        let ret_type: IrType = mangle_ir_type(compiler_ir.ir_parse_type(e.str_value), scope.type_names, scope.type_prefixes);
         // The lambda body sees the enclosing scope plus its own params; stamp each
         // param into a child scope so a param VarRef in the body carries its type.
         let mutable body_scope: LowerScope = scope;
@@ -2185,6 +2186,12 @@ public function lower_expr(e: Expr, scope: LowerScope) returns IrExpr {
             rty = compiler_ir.ir_parse_type("Result<Char, String>");
         }
         if kind == compiler_ir.callkind_function() {
+            let callback: IrType = lower_scope_type_of(scope, callee.name);
+            if callback.name == "Fn" {
+                let mutable call: IrExpr = IrExpr(compiler_ir.irex_call(), 0, "", false, callee.name, args, callback.type_args[callback.fn_param_count]);
+                call.call_kind = compiler_ir.callkind_closure();
+                return call;
+            }
             // An extern (FFI) call emits its Rust path directly, unprefixed.
             let ext_path: String = lookup_extern_path(scope.extern_names, scope.extern_paths, callee.name);
             if ext_path != "" {

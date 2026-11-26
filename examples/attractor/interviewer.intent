@@ -1,0 +1,115 @@
+module attractor_interviewer version "0.1.0";
+
+public enum QuestionKind {
+    MultipleChoice,
+    YesNo,
+    Freeform,
+    Confirmation,
+}
+
+public enum AnswerKind {
+    Submitted,
+    TimedOut,
+    AnswerSkipped,
+}
+
+public entity Question {
+    field text: String;
+    field kind: QuestionKind;
+    field options: Array<String>;
+    field stage: String;
+    field timeout_ms: Int;
+
+    constructor(text: String, kind: QuestionKind, options: Array<String>, stage: String, timeout_ms: Int)
+        requires timeout_ms >= 0
+    {
+        self.text = text;
+        self.kind = kind;
+        self.options = options;
+        self.stage = stage;
+        self.timeout_ms = timeout_ms;
+    }
+}
+
+public entity Answer {
+    field kind: AnswerKind;
+    field text: String;
+
+    constructor(kind: AnswerKind, text: String) {
+        self.kind = kind;
+        self.text = text;
+    }
+}
+
+public function render_question(question: Question) returns String {
+    let mutable text: String = question.text;
+    let guidance: String = match question.kind {
+        MultipleChoice => "Enter a number, shortcut, or skip.",
+        YesNo => "Enter yes or no.",
+        Freeform => "Enter your answer.",
+        Confirmation => "Enter yes to confirm.",
+    };
+    let is_choice: Bool = match question.kind { MultipleChoice => true, _ => false, };
+    if is_choice {
+        for index in 0..len(question.options) {
+            text = text + "\n" + (index + 1).to_string() + ". " + question.options[index];
+        }
+    }
+    return text + "\n" + guidance;
+}
+
+public function ask_with_callback(question: Question, reply: Fn(Question) -> Answer) returns Answer {
+    return reply(question);
+}
+
+public function auto_approve(question: Question) returns Answer {
+    if len(question.options) > 0 {
+        return Answer(Submitted, question.options[0]);
+    }
+    let affirmative: Bool = match question.kind {
+        YesNo => true,
+        Confirmation => true,
+        _ => false,
+    };
+    if affirmative {
+        return Answer(Submitted, "yes");
+    }
+    return Answer(AnswerSkipped, "");
+}
+
+public entity QueueInterviewer {
+    field answers: Array<Answer>;
+    field position: Int;
+
+    constructor(answers: Array<Answer>) {
+        self.answers = answers;
+        self.position = 0;
+    }
+
+    method ask(question: Question) returns Answer {
+        if self.position >= len(self.answers) {
+            return Answer(AnswerSkipped, "");
+        }
+        let selected: Answer = self.answers[self.position];
+        self.position = self.position + 1;
+        return selected;
+    }
+}
+
+test "callback, automatic, and queued interviewers share a question and answer contract" {
+    let options: Array<String> = ["publish", "revise"];
+    let question: Question = Question("Review changes", MultipleChoice, options, "review", 0);
+    let automatic: Answer = ask_with_callback(question, |input: Question| -> Answer => auto_approve(input));
+    assert_eq(automatic.text, "publish");
+    let answers: Array<Answer> = [Answer(Submitted, "revise"), Answer(TimedOut, "")];
+    let mutable queued: QueueInterviewer = QueueInterviewer(answers);
+    let first: Answer = queued.ask(question);
+    let second: Answer = queued.ask(question);
+    let third: Answer = queued.ask(question);
+    let timed_out: Bool = match second.kind { TimedOut => true, _ => false, };
+    let skipped: Bool = match third.kind { AnswerSkipped => true, _ => false, };
+    assert_eq(first.text, "revise");
+    assert(timed_out);
+    assert(skipped);
+    assert(render_question(question).contains("2. revise"));
+}

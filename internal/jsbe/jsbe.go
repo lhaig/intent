@@ -1315,6 +1315,9 @@ func (g *generator) generateCallExpr(expr *ir.CallExpr) string {
 		// non-entry modules calling local functions emit "fn is not defined"
 		// at runtime.
 		fnName := expr.Function
+		if expr.Kind == ir.CallClosure {
+			return fmt.Sprintf("%s(%s)", fnName, strings.Join(args, ", "))
+		}
 		if local := g.functions[expr.Function]; local != nil {
 			if g.namePrefix != "" && !local.IsSpecialization {
 				fnName = g.namePrefix + expr.Function

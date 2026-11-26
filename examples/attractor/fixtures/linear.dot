@@ -1,0 +1,6 @@
+digraph CI {
+    graph [goal="Run CI triage", default_max_retries=1]
+    start [shape=Mdiamond]
+    done [shape=Msquare]
+    start -> done [condition="outcome=success"]
+}

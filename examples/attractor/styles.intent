@@ -1,0 +1,205 @@
+module attractor_styles version "0.1.0";
+
+public entity StyleRule {
+    field selector: String;
+    field properties: Map<String, String>;
+
+    constructor(selector: String, properties: Map<String, String>) {
+        self.selector = selector;
+        self.properties = properties;
+    }
+}
+
+function property_separator(text: String) returns Int {
+    for index in 0..len(text) {
+        if text[index] == ':' {
+            return index;
+        }
+    }
+    return -1;
+}
+
+function split_stylesheet(text: String, delimiter: Char) returns Array<String> {
+    let mutable pieces: Array<String> = [];
+    let mutable begin: Int = 0;
+    let mutable quoted: Bool = false;
+    let mutable escaped: Bool = false;
+    for index in 0..len(text) {
+        let character: Char = text[index];
+        if escaped {
+            escaped = false;
+        } else if quoted and character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            quoted = not quoted;
+        } else if not quoted and character == delimiter {
+            pieces.push(text[begin..index]);
+            begin = index + 1;
+        }
+    }
+    pieces.push(text[begin..len(text)]);
+    return pieces;
+}
+
+function valid_selector(selector: String) returns Bool {
+    if selector == "*" {
+        return true;
+    }
+    let mutable begin: Int = 0;
+    if selector.starts_with("#") or selector.starts_with(".") {
+        begin = 1;
+    }
+    if len(selector) <= begin {
+        return false;
+    }
+    for index in begin..len(selector) {
+        let point: Int = selector[index].to_codepoint();
+        let letter: Bool = (point >= 65 and point <= 90) or (point >= 97 and point <= 122);
+        if not letter and (point < 48 or point > 57) and point != 45 and point != 95 {
+            return false;
+        }
+    }
+    return true;
+}
+
+function property_value(text: String) returns String {
+    if text == "" {
+        return "";
+    }
+    if text[0] != '"' {
+        for index in 0..len(text) {
+            if text[index].is_whitespace() or text[index] == '"' {
+                return "";
+            }
+        }
+        return text;
+    }
+    let mutable parsed: String = "";
+    let mutable escaped: Bool = false;
+    for index in 1..len(text) {
+        let character: Char = text[index];
+        if escaped {
+            parsed = parsed + character.to_string();
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            if index + 1 == len(text) {
+                return parsed;
+            }
+            return "";
+        } else {
+            parsed = parsed + character.to_string();
+        }
+    }
+    return "";
+}
+
+public function parse_stylesheet(text: String) returns Result<Array<StyleRule>, String> {
+    let mutable rules: Array<StyleRule> = [];
+    let blocks: Array<String> = split_stylesheet(text, '}');
+    for index in 0..len(blocks) {
+        let block: String = blocks[index].trim();
+        if block == "" {
+            if index < len(blocks) - 1 {
+                return Err("unexpected closing brace in model stylesheet");
+            }
+            continue;
+        }
+        if index == len(blocks) - 1 {
+            return Err("unclosed model stylesheet rule");
+        }
+        let pieces: Array<String> = split_stylesheet(block, '{');
+        if len(pieces) != 2 {
+            return Err("invalid model stylesheet rule");
+        }
+        let selector: String = pieces[0].trim();
+        if not valid_selector(selector) {
+            return Err("invalid model stylesheet selector " + selector);
+        }
+        let declarations: Array<String> = split_stylesheet(pieces[1], ';');
+        let mutable properties: Map<String, String> = [];
+        for declaration_index in 0..len(declarations) {
+            let declaration: String = declarations[declaration_index].trim();
+            if declaration == "" {
+                continue;
+            }
+            let separator: Int = property_separator(declaration);
+            if separator <= 0 {
+                return Err("invalid model stylesheet declaration in " + selector);
+            }
+            let key: String = declaration[0..separator].trim();
+            if key != "llm_model" and key != "llm_provider" and key != "reasoning_effort" {
+                return Err("unknown model stylesheet property " + key);
+            }
+            let value: String = property_value(declaration[separator + 1..len(declaration)].trim());
+            if value == "" {
+                return Err("invalid model stylesheet value for " + key);
+            }
+            if key == "reasoning_effort" and value != "low" and value != "medium" and value != "high" {
+                return Err("invalid reasoning_effort " + value);
+            }
+            properties.set(key, value);
+        }
+        if len(properties) == 0 {
+            return Err("missing model stylesheet declarations for " + selector);
+        }
+        rules.push(StyleRule(selector, properties));
+    }
+    return Ok(rules);
+}
+
+function match_specificity(selector: String, id: String, shape: String, classes: String) returns Int {
+    if selector == "*" {
+        return 0;
+    }
+    if selector == shape {
+        return 1;
+    }
+    if selector.starts_with(".") {
+        let name: String = selector[1..len(selector)];
+        let entries: Array<String> = classes.split(",");
+        for index in 0..len(entries) {
+            if entries[index].trim() == name {
+                return 2;
+            }
+        }
+    }
+    if selector == "#" + id {
+        return 3;
+    }
+    return -1;
+}
+
+public function model_property(property: String, id: String, shape: String, attributes: Map<String, String>, defaults: Map<String, String>, rules: Array<StyleRule>) returns String {
+    if attributes.contains(property) {
+        return attributes.get(property, "");
+    }
+    let mutable selected: String = defaults.get(property, "");
+    let mutable best: Int = 0;
+    let classes: String = attributes.get("class", "");
+    for index in 0..len(rules) {
+        let rule: StyleRule = rules[index];
+        let specificity: Int = match_specificity(rule.selector, id, shape, classes);
+        if specificity >= best and rule.properties.contains(property) {
+            best = specificity;
+            selected = rule.properties.get(property, "");
+        }
+    }
+    return selected;
+}
+
+test "stylesheet parsing preserves delimiters in quoted values and rejects unknown properties" {
+    let open: String = '{'.to_string();
+    let close: String = '}'.to_string();
+    let parsed: Result<Array<StyleRule>, String> = parse_stylesheet("box " + open + " llm_model: \"a;" + close + "b\"; " + close);
+    assert(parsed.is_ok());
+    let empty: Array<StyleRule> = [];
+    let rules: Array<StyleRule> = match parsed {
+        Ok(found) => found,
+        Err(_) => empty,
+    };
+    assert_eq(rules[0].properties.get("llm_model", ""), "a;" + close + "b");
+    let invalid: Result<Array<StyleRule>, String> = parse_stylesheet("box " + open + " llm_mode: invalid; " + close);
+    assert(invalid.is_err());
+}

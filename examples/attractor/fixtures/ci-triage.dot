@@ -1,0 +1,12 @@
+digraph CI {
+    graph [goal="Summarize CI failures", test_log="test.log", triage_report="triage.md"]
+    start [shape=Mdiamond]
+    triage [type="ci.triage", goal_gate=true]
+    review [type=conditional]
+    done [shape=Msquare]
+
+    start -> triage
+    triage -> review [condition="context.failed_tests!=0"]
+    triage -> done [condition="context.failed_tests=0"]
+    review -> done
+}

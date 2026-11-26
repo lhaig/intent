@@ -16,7 +16,26 @@ jobs:
         with:
           go-version: "1.26"
           cache: false
-      - run: go test ./...
+      - name: Run Go tests
+        id: go-tests
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/attractor-ci"
+          go test ./... 2>&1 | tee "$RUNNER_TEMP/attractor-ci/test.log"
+      - name: Run Attractor tests
+        id: attractor-tests
+        shell: bash
+        run: make test-attractor ATTRACTOR_SMOKE_ARGS=--interruption 2>&1 | tee -a "$RUNNER_TEMP/attractor-ci/test.log"
+      - name: Summarize test failures with Attractor
+        if: ${{ failure() && (steps.go-tests.outcome == 'failure' || steps.attractor-tests.outcome == 'failure') }}
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/attractor-ci"
+          go build -o "$work/intentc" ./cmd/intentc
+          cd "$work"
+          ./intentc build "$GITHUB_WORKSPACE/examples/attractor/cli.intent"
+          ./cli run "$GITHUB_WORKSPACE/examples/attractor/fixtures/ci-triage.dot" pipeline
+          cat triage.md >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build

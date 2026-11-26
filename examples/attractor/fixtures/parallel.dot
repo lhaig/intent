@@ -1,0 +1,17 @@
+digraph Branches {
+    fanout [shape=component];
+    branch_fail [shape=parallelogram, tool_command="exit 7"];
+    branch_z [shape=parallelogram, tool_command="printf z"];
+    branch_a [shape=parallelogram, tool_command="printf a"];
+    join [shape=tripleoctagon];
+    verify [type=conditional];
+    start -> fanout;
+    fanout -> branch_fail;
+    fanout -> branch_z;
+    fanout -> branch_a;
+    branch_fail -> join;
+    branch_z -> join;
+    branch_a -> join;
+    join -> verify [condition="context.parallel.fan_in.best_id=branch_a && context.tool.output=\"\""];
+    verify -> end;
+}

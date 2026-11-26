@@ -1,0 +1,315 @@
+module attractor_engine version "0.1.0";
+
+import "dot.intent";
+import "edge_selection.intent";
+import "interviewer.intent";
+import "retry.intent";
+import "transforms.intent";
+import "types.intent";
+import "validation.intent";
+
+public function validate(graph: PipelineGraph) returns Result<Bool, String> {
+    return attractor_validation.validate_graph(graph.nodes, len(graph.nodes), graph.edges, len(graph.edges));
+}
+
+function find_node(nodes: Array<NodeAttr>, id: String) returns Int {
+    for index in 0..len(nodes) {
+        if nodes[index].id == id {
+            return index;
+        }
+    }
+    return -1;
+}
+
+function unmet_goal(nodes: Array<NodeAttr>, outcomes: Map<String, String>) returns Int {
+    for index in 0..len(nodes) {
+        let node: NodeAttr = nodes[index];
+        if node.goal_gate and outcomes.contains(node.id) {
+            let status: String = outcomes.get(node.id, "");
+            if status != "success" and status != "partial_success" {
+                return index;
+            }
+        }
+    }
+    return -1;
+}
+
+function failure_edges(edges: Array<EdgeAttr>) returns Array<EdgeAttr> {
+    let mutable selected: Array<EdgeAttr> = [];
+    for index in 0..len(edges) {
+        if attractor_edge_selection.is_failure_condition(edges[index].condition) {
+            selected.push(edges[index]);
+        }
+    }
+    return selected;
+}
+
+function supports_node(node: NodeAttr) returns Bool {
+    if node.handler_command != "" {
+        return false;
+    }
+    let kind: String = attractor_types.resolved_handler_type(node);
+    return kind == "start" or kind == "exit" or kind == "conditional" or kind == "codergen" or kind == "ci.triage";
+}
+
+function failure_message(node: NodeAttr, outcome: Outcome) returns String {
+    if outcome.failure_reason != "" {
+        return "stage " + node.id + " failed: " + outcome.failure_reason;
+    }
+    return "stage " + node.id + " failed";
+}
+
+// RunState identifies the next node to execute. A transition updates this
+// state only after the handler outcome has been processed.
+public entity RunState {
+    field current_node: String;
+    field completed_nodes: Array<String>;
+    field outcomes: Map<String, String>;
+    field retry_counts: Map<String, Int>;
+    field context: PipelineContext;
+    field status: String;
+    field error: String;
+    field current_attempt: Int;
+    field retry_at_ms: Int;
+
+    constructor(current_node: String, completed_nodes: Array<String>, outcomes: Map<String, String>, retry_counts: Map<String, Int>, context: PipelineContext, status: String, error: String) {
+        self.current_node = current_node;
+        self.completed_nodes = completed_nodes;
+        self.outcomes = outcomes;
+        self.retry_counts = retry_counts;
+        self.context = context;
+        self.status = status;
+        self.error = error;
+        self.current_attempt = 0;
+        self.retry_at_ms = 0;
+    }
+}
+
+public function start(graph: PipelineGraph) returns Result<RunState, String> {
+    let checked: Bool = validate(graph)?;
+    let index: Int = attractor_validation.find_start_index(graph.nodes, len(graph.nodes));
+    if index < 0 {
+        return Err("pipeline has no start node");
+    }
+    return restart_at(graph, graph.nodes[index].id);
+}
+
+public function restart_at(graph: PipelineGraph, target: String) returns Result<RunState, String> {
+    if find_node(graph.nodes, target) < 0 {
+        return Err("pipeline has no restart target " + target);
+    }
+    let mutable initial_values: Map<String, String> = [];
+    let names: Array<String> = graph.attributes.keys();
+    for index in 0..len(names) {
+        let key: String = names[index];
+        let value: String = graph.attributes.get(key, "");
+        initial_values.set("graph." + key, value[0..len(value)]);
+        initial_values.set(key, value);
+    }
+    let graph_goal: String = graph.meta.pipeline_goal;
+    initial_values.set("goal", graph_goal[0..len(graph_goal)]);
+    initial_values.set("graph.goal", graph_goal);
+    initial_values.set("attractor.provider", "configured");
+    return Ok(start_branch(target, PipelineContext(initial_values)));
+}
+
+function finish(state: RunState, failure: String) returns RunState {
+    let mutable finished: RunState = state;
+    if failure == "" {
+        finished.status = "success";
+    } else {
+        finished.status = "failed";
+        finished.error = failure;
+    }
+    return finished;
+}
+
+function retry_destination(graph: PipelineGraph, node: NodeAttr, allow_graph_fallback: Bool) returns String {
+    let mutable candidates: Array<String> = [node.retry_target, node.fallback_retry_target];
+    if allow_graph_fallback {
+        candidates.push(graph.meta.retry_target);
+        candidates.push(graph.meta.fallback_retry_target);
+    }
+    for index in 0..len(candidates) {
+        let candidate: String = candidates[index];
+        if candidate != "" and find_node(graph.nodes, candidate) >= 0 {
+            return candidate;
+        }
+    }
+    return "";
+}
+
+function finish_at_exit(graph: PipelineGraph, state: RunState) returns RunState {
+    let unmet: Int = unmet_goal(graph.nodes, state.outcomes);
+    if unmet < 0 {
+        return finish(state, "");
+    }
+    let failed: NodeAttr = graph.nodes[unmet];
+    let target: String = retry_destination(graph, failed, true);
+    if target == "" {
+        return finish(state, "goal gate unsatisfied: " + failed.id);
+    }
+    return move_to(state, target);
+}
+
+public function start_branch(start_id: String, context: PipelineContext) returns RunState {
+    let completed: Array<String> = [];
+    let outcomes: Map<String, String> = [];
+    let counts: Map<String, Int> = [];
+    let mutable initial: PipelineContext = context;
+    initial.set_value("current_node", start_id);
+    return RunState(start_id, completed, outcomes, counts, initial, "running", "");
+}
+
+public function complete_branch(graph: PipelineGraph, state: RunState) returns RunState {
+    return finish_at_exit(graph, state);
+}
+
+public function pending_node(graph: PipelineGraph, state: RunState) returns Result<NodeAttr, String> {
+    let index: Int = find_node(graph.nodes, state.current_node);
+    if index < 0 {
+        return Err("pipeline lost its current node " + state.current_node);
+    }
+    return Ok(graph.nodes[index]);
+}
+
+public function advance(graph: PipelineGraph, state: RunState) returns Result<RunState, String>
+    requires state.status == "running"
+{
+    let node: NodeAttr = pending_node(graph, state)?;
+    if node.is_exit() {
+        return Ok(finish_at_exit(graph, state));
+    }
+    if not supports_node(node) {
+        return Ok(finish(state, "unsupported handler for node " + node.id));
+    }
+
+    emit_event("stage_started", node.id);
+    // The parser has already applied graph defaults, including explicit zero.
+    let policy: RetryPolicy = attractor_retry.stage_policy(node);
+    let execution: StageExecution = attractor_retry.execute_stage(node, state.context, policy);
+    return apply_stage(graph, state, node, execution);
+}
+
+public function retry_delay_ms(node: NodeAttr, state: RunState, outcome: Outcome) returns Int {
+    let policy: RetryPolicy = attractor_retry.stage_policy(node);
+    let attempt: Int = state.current_attempt + 1;
+    if outcome.is_retriable() and attempt < policy.max_attempts {
+        return attractor_retry.delay_for_attempt(attempt, policy);
+    }
+    return 0;
+}
+
+public function advance_with_outcome(graph: PipelineGraph, state: RunState, outcome: Outcome, retry_at_ms: Int) returns Result<RunState, String>
+    requires state.status == "running"
+    requires retry_at_ms >= 0
+{
+    let node: NodeAttr = pending_node(graph, state)?;
+    let attempt: Int = state.current_attempt + 1;
+    if retry_at_ms > 0 {
+        let mutable waiting: RunState = state;
+        waiting.current_attempt = attempt;
+        waiting.retry_at_ms = retry_at_ms;
+        waiting.context.set_value("internal.retry_count." + node.id, attempt.to_string());
+        emit_event("stage_retrying", node.id + " after attempt " + attempt.to_string() + ": " + outcome.failure_reason);
+        return Ok(waiting);
+    }
+    return apply_stage(graph, state, node, StageExecution(outcome, attempt));
+}
+
+function move_to(state: RunState, target: String) returns RunState {
+    let mutable moved: RunState = state;
+    moved.context.set_value("current_node", target);
+    moved.current_node = target;
+    return moved;
+}
+
+function apply_stage(graph: PipelineGraph, state: RunState, node: NodeAttr, execution: StageExecution) returns Result<RunState, String> {
+    let outcome: Outcome = execution.outcome;
+    let mutable status: String = attractor_edge_selection.status_to_string(outcome.status);
+    if status == "retry" {
+        status = "fail";
+    }
+    let mutable next: RunState = state;
+    next.current_attempt = 0;
+    next.retry_at_ms = 0;
+    next.completed_nodes.push(node.id);
+    if status != "skipped" {
+        let outcome_key: String = node.id;
+        next.outcomes.set(outcome_key, status[0..len(status)]);
+    }
+    let count_key: String = node.id;
+    next.retry_counts.set(count_key, execution.attempts - 1);
+    let updates: Array<String> = outcome.context_updates.keys();
+    for index in 0..len(updates) {
+        let key: String = updates[index];
+        let value: String = outcome.context_updates.get(key, "");
+        next.context.set_value(key, value);
+    }
+    next.context.set_value("outcome", status);
+    next.context.set_value("last_stage", node.id);
+    next.context.set_value("internal.retry_count." + node.id, "0");
+    if outcome.preferred_label != "" {
+        next.context.set_value("preferred_label", outcome.preferred_label);
+    }
+    emit_event("stage_finished", node.id + " " + status);
+
+    if outcome.join_node != "" and outcome.is_success() {
+        return Ok(move_to(next, outcome.join_node));
+    }
+
+    let mutable outgoing: Array<EdgeAttr> = attractor_edge_selection.edges_from_node(graph.edges, len(graph.edges), node.id);
+    if status == "fail" {
+        outgoing = failure_edges(outgoing);
+    }
+    let selected: Int = attractor_edge_selection.select_edge(
+        outgoing, len(outgoing), status, outcome.preferred_label,
+        outcome.suggested_next_ids, len(outcome.suggested_next_ids), next.context.values
+    );
+    if selected < 0 {
+        if status == "fail" {
+            let retry_target: String = retry_destination(graph, node, false);
+            if retry_target == "" {
+                return Ok(finish(next, failure_message(node, outcome)));
+            }
+            return Ok(move_to(next, retry_target));
+        }
+        return Ok(finish_at_exit(graph, next));
+    }
+    if outgoing[selected].loop_restart {
+        next.status = "restarting";
+    }
+    return Ok(move_to(next, outgoing[selected].to_node));
+}
+
+public function run(graph: PipelineGraph) returns Result<Bool, String> {
+    let mutable state: RunState = start(graph)?;
+    while state.status == "running" or state.status == "restarting" {
+        if state.status == "restarting" {
+            state = restart_at(graph, state.current_node)?;
+        } else {
+            state = advance(graph, state)?;
+        }
+    }
+    if state.status == "failed" {
+        return Err(state.error);
+    }
+    return Ok(true);
+}
+
+test "goal gates can fall back to the graph while failed stages use their node targets" {
+    let mutable gate: NodeAttr = NodeAttr("gate", "", "box", "", "", 0, true, "missing", 0);
+    let recover: NodeAttr = NodeAttr("recover", "", "box", "conditional", "", 0, false, "", 0);
+    let retry: NodeAttr = NodeAttr("retry", "", "box", "conditional", "", 0, false, "", 0);
+    let nodes: Array<NodeAttr> = [recover, retry];
+    let edges: Array<EdgeAttr> = [];
+    let attributes: Map<String, String> = [];
+    let mutable meta: GraphMeta = GraphMeta("", "", 0, "");
+    meta.fallback_retry_target = "recover";
+    let graph: PipelineGraph = PipelineGraph(meta, nodes, edges, attributes);
+    assert_eq(retry_destination(graph, gate, true), "recover");
+    assert_eq(retry_destination(graph, gate, false), "");
+    gate.fallback_retry_target = "retry";
+    assert_eq(retry_destination(graph, gate, true), "retry");
+    assert_eq(retry_destination(graph, gate, false), "retry");
+}

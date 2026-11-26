@@ -1,0 +1,19 @@
+digraph ProviderSmoke {
+    graph [goal="Create a hello world Python script"];
+    plan [
+        prompt="Write a one-sentence plan for: $goal"
+        timeout=30s
+    ];
+    implement [
+        prompt="Return the complete Python source for: $goal"
+        goal_gate=true
+        timeout=30s
+    ];
+    review [
+        prompt="Explain one way to test this requirement: $goal"
+        timeout=30s
+    ];
+    start -> plan -> implement;
+    implement -> review [condition="outcome=success"];
+    review -> end [condition="outcome=success"];
+}

@@ -1,0 +1,394 @@
+module attractor_cli version "0.1.0";
+
+import "artifacts.intent";
+import "dot.intent";
+import "edge_selection.intent";
+import "engine.intent";
+import "handlers.intent";
+import "human.intent";
+import "parallel.intent";
+import "provider.intent";
+import "retry.intent";
+import "storage.intent";
+import "supervisor.intent";
+import "tools.intent";
+import "transforms.intent";
+import "types.intent";
+import "validation.intent";
+
+extern function retry_deadline(delay_ms: Int, jitter: Bool) returns Int
+    from "attractor_native::retry_deadline";
+
+extern function wait_until(deadline: Int) returns Void
+    from "attractor_native::wait_until";
+
+function lint_graph(graph: PipelineGraph) returns Result<String, String> {
+    let errors: Array<Diagnostic> = attractor_validation.validate_errors(graph.nodes, len(graph.nodes), graph.edges, len(graph.edges));
+    let warnings: Array<Diagnostic> = attractor_validation.validate_warnings(graph.nodes, len(graph.nodes), graph.edges, len(graph.edges));
+    for issue in warnings {
+        print("warning [" + issue.rule + "] " + issue.node_id + ": " + issue.message);
+    }
+    if len(errors) == 0 {
+        return Ok("ok");
+    }
+    let mutable messages: String = "";
+    for issue in errors {
+        if messages != "" {
+            messages = messages + "\n";
+        }
+        messages = messages + "error [" + issue.rule + "] " + issue.message;
+    }
+    return Err(messages);
+}
+
+function status(run_dir: String) returns Result<String, String> {
+    let mutable active_dir: String = run_dir;
+    let mutable stored: StoredRun = attractor_run_storage.load(active_dir)?;
+    while stored.state.status == "restarting" and file_exists(attractor_run_storage.checkpoint_path(active_dir + "/.restart")) {
+        active_dir = active_dir + "/.restart";
+        stored = attractor_run_storage.load(active_dir)?;
+    }
+    let state: RunState = stored.state;
+    let summary: String = state.status + " at " + state.current_node;
+    if state.error != "" {
+        return Ok(summary + ": " + state.error);
+    }
+    return Ok(summary);
+}
+
+function continue_run(graph: PipelineGraph, source: String, run_dir: String, state: RunState) returns Result<String, String> {
+    let mutable cursor: RunCursor = RunCursor(run_dir, state);
+    while cursor.state.status == "running" or cursor.state.status == "restarting" {
+        cursor = take_step(graph, source, cursor)?;
+    }
+    if cursor.state.status == "failed" {
+        return Err(cursor.state.error);
+    }
+    return Ok("ok");
+}
+
+entity RunCursor {
+    field directory: String;
+    field state: RunState;
+
+    constructor(directory: String, state: RunState) {
+        self.directory = directory;
+        self.state = state;
+    }
+}
+
+function take_step(graph: PipelineGraph, source: String, cursor: RunCursor) returns Result<RunCursor, String> {
+    let mutable current: RunState = cursor.state;
+    let mutable active_dir: String = cursor.directory;
+    if current.status == "restarting" {
+        let target: String = current.current_node;
+        if active_dir != "" {
+            active_dir = active_dir + "/.restart";
+            let created: Void = create_dir(active_dir)?;
+            if file_exists(attractor_run_storage.checkpoint_path(active_dir)) {
+                let stored: StoredRun = attractor_run_storage.load(active_dir)?;
+                return Ok(RunCursor(active_dir, stored.state));
+            }
+        }
+        emit_event("pipeline_restarted", target);
+        current = attractor_engine.restart_at(graph, target)?;
+    } else {
+        current = run_step(graph, active_dir, current)?;
+    }
+    if active_dir != "" {
+        let saved: Void = attractor_run_storage.save(active_dir, source, current)?;
+    }
+    return Ok(RunCursor(active_dir, current));
+}
+
+function run_step(graph: PipelineGraph, run_dir: String, state: RunState) returns Result<RunState, String> {
+    let node: NodeAttr = attractor_engine.pending_node(graph, state)?;
+    let stage_dir: String = attractor_run_storage.stage_path(run_dir, node.id)?;
+    if node.is_exit() {
+        let finished: RunState = attractor_engine.advance(graph, state)?;
+        if stage_dir != "" and finished.status != "running" {
+            let outcome: Outcome = terminal_outcome(node, finished);
+            let saved: Void = attractor_run_storage.save_outcome(stage_dir, outcome, 1)?;
+        }
+        return Ok(finished);
+    }
+
+    wait_until(state.retry_at_ms);
+    emit_event("stage_started", node.id);
+    let kind: String = attractor_types.resolved_handler_type(node);
+    let mutable outcome: Outcome = run_attempt(graph, node, kind, state, run_dir, stage_dir)?;
+    let delay: Int = attractor_engine.retry_delay_ms(node, state, outcome);
+    let mutable deadline: Int = 0;
+    if delay > 0 {
+        deadline = retry_deadline(delay, node.retry_jitter);
+    } else if outcome.is_retriable() {
+        outcome = attractor_retry.exhausted_outcome(outcome, node.allow_partial);
+    }
+    if stage_dir != "" {
+        let saved: Void = attractor_run_storage.save_outcome(stage_dir, outcome, state.current_attempt + 1)?;
+    }
+    return attractor_engine.advance_with_outcome(graph, state, outcome, deadline);
+}
+
+function run_attempt(graph: PipelineGraph, node: NodeAttr, kind: String, state: RunState, run_dir: String, stage_dir: String) returns Result<Outcome, String> {
+    let inputs: Result<String, String> = attractor_artifacts.render_artifact_inputs(node, run_dir, state.completed_nodes);
+    if inputs.is_err() {
+        let detail: String = match inputs {
+            Ok(_) => "",
+            Err(message) => message,
+        };
+        return Ok(attractor_retry.failed_outcome(detail));
+    }
+    let artifacts: String = match inputs {
+        Ok(text) => text,
+        Err(_) => "",
+    };
+    return execute_native_handler(graph, node, kind, state.context, stage_dir, artifacts);
+}
+
+function terminal_outcome(node: NodeAttr, state: RunState) returns Outcome {
+    if state.status == "failed" {
+        return attractor_retry.failed_outcome(state.error);
+    }
+    return attractor_retry.attempt_outcome(node, state.context);
+}
+
+function execute_native_handler(graph: PipelineGraph, node: NodeAttr, kind: String, context: PipelineContext, stage_dir: String, artifacts: String) returns Result<Outcome, String> {
+    if node.handler_command != "" {
+        return Ok(attractor_tools.execute_tool(node, stage_dir));
+    }
+    if kind == "wait.human" {
+        return Ok(attractor_human.ask(graph, node, artifacts));
+    }
+    if kind == "tool" {
+        return Ok(attractor_tools.execute_tool(node, stage_dir));
+    }
+    if kind == "parallel" {
+        return run_parallel(graph, node, context, stage_dir);
+    }
+    if kind == "parallel.fan_in" {
+        return Ok(select_parallel_outcome(node, context));
+    }
+    if kind == "stack.manager_loop" {
+        let managed: Result<Outcome, String> = run_manager(graph, node, stage_dir);
+        return Ok(attractor_retry.finalize_handler_result(managed));
+    }
+    if kind == "codergen" {
+        let prompt: String = attractor_handlers.resolve_prompt(node, context) + artifacts;
+        if stage_dir != "" {
+            let saved: Void = attractor_run_storage.save_prompt(stage_dir, prompt)?;
+        }
+        return Ok(attractor_provider.execute_codergen(node, prompt));
+    }
+    return Ok(attractor_retry.attempt_outcome(node, context));
+}
+
+function select_parallel_outcome(node: NodeAttr, context: PipelineContext) returns Outcome {
+    let heuristic: Outcome = attractor_parallel.fan_in(context, "");
+    let prompt: String = attractor_handlers.resolve_prompt(node, context);
+    if prompt == "" or not heuristic.is_success() {
+        return heuristic;
+    }
+    let candidates: String = context.get_value("parallel.results", "[]");
+    let response: Result<String, String> = attractor_provider.native_prompt(node, prompt
+        + "\nSelect a successful branch from this JSON. Reply with its exact ID.\n" + candidates);
+    return match response {
+        Ok(selection) => selected_parallel_branch(context, selection.trim()),
+        Err(details) => attractor_retry.classify_failure(details),
+    };
+}
+
+function selected_parallel_branch(context: PipelineContext, selection: String) returns Outcome {
+    if selection == "" {
+        return attractor_retry.failed_outcome("fan-in provider did not select a branch");
+    }
+    return attractor_parallel.fan_in(context, selection);
+}
+
+function load_child(config: ManagerConfig, child_dir: String) returns Result<StoredRun, String> {
+    if child_dir != "" and file_exists(attractor_run_storage.checkpoint_path(child_dir)) {
+        return attractor_run_storage.load(child_dir);
+    }
+    if not config.autostart {
+        return Err("manager requires an existing child checkpoint when autostart is disabled");
+    }
+    if config.child_file == "" {
+        return Err("manager requires stack.child_dotfile");
+    }
+    let source: String = read_file(config.child_file)?;
+    let graph: PipelineGraph = attractor_transforms.parse_and_expand(source)?;
+    let child: RunState = attractor_engine.start(graph)?;
+    if child_dir != "" {
+        let saved: Void = attractor_run_storage.save(child_dir, source, child)?;
+    }
+    return Ok(StoredRun(source, child));
+}
+
+function run_manager(parent: PipelineGraph, node: NodeAttr, stage_dir: String) returns Result<Outcome, String> {
+    let config: ManagerConfig = attractor_supervisor.read_config(parent, node)?;
+    let child_dir: String = attractor_run_storage.stage_path(stage_dir, "child")?;
+    let child: StoredRun = load_child(config, child_dir)?;
+    let graph: PipelineGraph = attractor_transforms.parse_and_expand(child.source)?;
+    let mutable cursor: RunCursor = RunCursor(child_dir, child.state);
+    for cycle in 0..config.max_cycles {
+        let assessed: Outcome = attractor_supervisor.manager_outcome(cursor.state, config.stop_condition, false);
+        if not assessed.is_retriable() {
+            return Ok(assessed);
+        }
+        if config.autostart {
+            cursor = take_step(graph, child.source, cursor)?;
+        } else {
+            let observed: StoredRun = attractor_run_storage.load(child_dir)?;
+            cursor.state = observed.state;
+        }
+        emit_event("manager_observed_child", node.id + " " + cursor.state.current_node);
+        if config.wait and (cursor.state.status == "running" or cursor.state.status == "restarting") {
+            let deadline: Int = retry_deadline(config.interval_ms, false);
+            wait_until(deadline);
+        }
+    }
+    return Ok(attractor_supervisor.manager_outcome(cursor.state, config.stop_condition, true));
+}
+
+function run_parallel(graph: PipelineGraph, node: NodeAttr, context: PipelineContext, stage_dir: String) returns Result<Outcome, String> {
+    let outgoing: Array<EdgeAttr> = attractor_edge_selection.edges_from_node(graph.edges, len(graph.edges), node.id);
+    if len(outgoing) == 0 {
+        return Ok(attractor_retry.failed_outcome("parallel stage has no branches"));
+    }
+    let join: String = attractor_parallel.find_join(graph, outgoing);
+    if join == "" {
+        return Ok(attractor_retry.failed_outcome("parallel branches have no common fan-in stage"));
+    }
+    let branch_root: String = attractor_run_storage.stage_path(stage_dir, "branches")?;
+    let mutable result_json: String = "[";
+    let mutable count: Int = 0;
+    let mutable successes: Int = 0;
+    let mutable failures: Int = 0;
+    emit_event("parallel_started", node.id);
+    for edge in outgoing {
+        let root_id: String = edge.to_node;
+        let branch_dir: String = attractor_run_storage.stage_path(branch_root, root_id)?;
+        emit_event("parallel_branch_started", root_id);
+        let branch: RunState = run_branch(graph, branch_dir, root_id, join, context)?;
+        let mutable result_status: String = branch.context.get_value("outcome", "success");
+        let mutable reason: String = branch.error;
+        if branch.status == "failed" {
+            result_status = "fail";
+        } else if branch.current_node != join {
+            result_status = "fail";
+            reason = "parallel branch completed before reaching its fan-in node";
+        }
+        let score: Int = attractor_dot.parse_nonnegative_integer(branch.context.get_value("parallel.score", "0"));
+        if count > 0 {
+            result_json = result_json + ",";
+        }
+        result_json = result_json + attractor_run_storage.encode_parallel_result(root_id, result_status, score, reason);
+        count = count + 1;
+        emit_event("parallel_branch_finished", root_id + " " + result_status);
+        if result_status == "success" {
+            successes = successes + 1;
+            if node.join_policy == "first_success" {
+                break;
+            }
+        } else if result_status == "fail" {
+            failures = failures + 1;
+        }
+    }
+    let mutable updates: Map<String, String> = [];
+    updates.set("parallel.results", result_json + "]");
+    updates.set("parallel.result_count", count.to_string());
+    let suggested: Array<String> = [];
+    let mutable outcome: Outcome = Outcome(Success, "", "parallel branches completed", "", suggested, updates);
+    outcome.join_node = join;
+    if node.join_policy == "first_success" and successes == 0 {
+        outcome.status = Fail;
+        outcome.failure_reason = "no successful parallel branch";
+    } else if node.join_policy == "wait_all" and failures > 0 {
+        outcome.status = PartialSuccess;
+    }
+    emit_event("parallel_finished", node.id);
+    return Ok(outcome);
+}
+
+function run_branch(graph: PipelineGraph, branch_dir: String, root_id: String, join: String, context: PipelineContext) returns Result<RunState, String> {
+    let mutable branch: RunState = attractor_engine.start_branch(root_id, context);
+    while branch.status == "running" {
+        if branch.current_node == join {
+            branch = attractor_engine.complete_branch(graph, branch);
+        } else {
+            branch = run_step(graph, branch_dir, branch)?;
+        }
+    }
+    return Ok(branch);
+}
+
+function resume(run_dir: String) returns Result<String, String> {
+    let locked: Void = attractor_run_storage.lock(run_dir, false)?;
+    let stored: StoredRun = attractor_run_storage.load(run_dir)?;
+    let graph: PipelineGraph = attractor_transforms.parse_and_expand(stored.source)?;
+    let checked: Bool = attractor_engine.validate(graph)?;
+    return continue_run(graph, stored.source, run_dir, stored.state);
+}
+
+function execute_command(command: String, path: String, run_dir: String) returns Result<String, String> {
+    if command == "status" {
+        return status(path);
+    }
+    if command == "resume" {
+        return resume(path);
+    }
+    let source: String = read_file(path)?;
+    let graph: PipelineGraph = attractor_transforms.parse_and_expand(source)?;
+    if command == "validate" {
+        return lint_graph(graph);
+    }
+    if run_dir == "" and attractor_artifacts.requires_saved_run(graph) {
+        return Err("pipeline artifact inputs require a run directory");
+    }
+    let state: RunState = attractor_engine.start(graph)?;
+    if run_dir == "" {
+        return continue_run(graph, source, run_dir, state);
+    }
+    let locked: Void = attractor_run_storage.lock(run_dir, true)?;
+    let checkpoint: String = attractor_run_storage.checkpoint_path(run_dir);
+    if file_exists(checkpoint) {
+        return Err("run directory already contains a checkpoint. Use resume or choose a new directory.");
+    }
+    let saved: Void = attractor_run_storage.save(run_dir, source, state)?;
+    return continue_run(graph, source, run_dir, state);
+}
+
+entry function main() returns Int {
+    let arguments: Array<String> = args();
+    let usage: String = "usage: attractor validate <pipeline.dot>\n"
+        + "       attractor run <pipeline.dot> [run-dir]\n"
+        + "       attractor <status|resume> <run-dir>";
+    if len(arguments) < 3 or len(arguments) > 4 {
+        print(usage);
+        return 2;
+    }
+    let command: String = arguments[1];
+    if command != "validate" and command != "run" and command != "status" and command != "resume" {
+        print(usage);
+        return 2;
+    }
+    let mutable run_dir: String = "";
+    if len(arguments) == 4 {
+        if command != "run" or arguments[3] == "" {
+            print(usage);
+            return 2;
+        }
+        run_dir = arguments[3];
+    }
+
+    let result_of_command: Result<String, String> = execute_command(command, arguments[2], run_dir);
+    let message: String = match result_of_command {
+        Ok(text) => text,
+        Err(details) => arguments[2] + ": " + details,
+    };
+    print(message);
+    if result_of_command.is_err() {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,7 @@
+digraph ToolTimeout {
+    start [shape=Mdiamond]
+    run_tool [type=tool, tool_command="sleep 0.25; printf leaked > timed-out.txt", timeout="20ms"]
+    done [shape=Msquare]
+
+    start -> run_tool -> done
+}

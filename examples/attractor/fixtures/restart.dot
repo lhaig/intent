@@ -1,0 +1,12 @@
+digraph Restart {
+    dirty [shape=parallelogram, tool_command="printf dirty"];
+    check [type=conditional];
+    clean [type=conditional];
+    stale [shape=parallelogram, tool_command="exit 3"];
+    start -> dirty;
+    dirty -> check [loop_restart=true];
+    check -> clean [condition="context.tool.output=\"\""];
+    check -> stale;
+    clean -> end;
+    stale -> end;
+}

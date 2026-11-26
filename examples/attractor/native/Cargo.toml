@@ -1,0 +1,12 @@
+[package]
+name = "attractor_native"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = "1"
+tempfile = "3"
+reqwest = { version = "0.12", features = ["blocking"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

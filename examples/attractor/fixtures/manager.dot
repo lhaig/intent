@@ -1,0 +1,8 @@
+digraph Manager {
+    graph [stack.child_dotfile="child.dot"];
+    manager [shape=house, manager.actions=observe, manager.max_cycles=5];
+    verify [type=conditional];
+    start -> manager;
+    manager -> verify [condition="context.stack.child.status=completed"];
+    verify -> end;
+}

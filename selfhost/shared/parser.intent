@@ -184,14 +184,18 @@ public entity Parser {
             let k: Int = self.tokens[i].kind;
             if k == shared_lexer.tk_lt() {
                 depth = depth + 1;
-            } else {
-                if k == shared_lexer.tk_gt() {
-                    depth = depth - 1;
-                } else {
-                    if k == shared_lexer.tk_eof() {
-                        return false;
-                    }
+            } else if k == shared_lexer.tk_gt() {
+                depth = depth - 1;
+            } else if k == shared_lexer.tk_lparen() {
+                if self.tokens[i - 1].text != "Fn" {
+                    return false;
                 }
+            } else if k != shared_lexer.tk_ident() and k != shared_lexer.kw_int_type()
+                and k != shared_lexer.kw_string_type() and k != shared_lexer.kw_bool_type()
+                and k != shared_lexer.kw_void_type() and k != shared_lexer.tk_comma()
+                and k != shared_lexer.tk_rparen() and k != shared_lexer.tk_thin_arrow()
+            {
+                return false;
             }
             i = i + 1;
         }
@@ -2485,3 +2489,15 @@ test "continue parses as st_continue, not st_expr" {
     assert_eq(inner.kind, shared_ast.st_continue());
 }
 
+test "generic lookahead stops at the boundary of a comparison expression" {
+    let open: String = '{'.to_string();
+    let close: String = '}'.to_string();
+    let source: String = "module m version \"1.0\"; function f(n: Int) returns Int " + open
+        + " while n < 10 " + open + " if n > (8 + 1) " + open + " return n; " + close
+        + " break; " + close + " return n; " + close;
+    let program: Program = parse(source);
+    assert_eq(program.error, "");
+    let statements: Array<Stmt> = program.functions[0].body.stmts;
+    assert_eq(len(statements), 2);
+    assert_eq(statements[0].expr.name, "<");
+}

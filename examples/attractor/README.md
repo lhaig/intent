@@ -1,0 +1,96 @@
+# Attractor in Intent
+
+Compile the native command from the repository root with Cargo and Rust 1.89 or newer.
+
+```sh
+make build
+./intentc build examples/attractor/cli.intent
+./cli validate examples/attractor/fixtures/linear.dot
+./cli run examples/attractor/fixtures/linear.dot run-dir
+./cli status run-dir
+./cli resume run-dir
+```
+
+`validate` reports DOT and graph diagnostics. `run` validates the graph and
+reports stage events on stderr. Invalid graphs and failed runs exit with status
+1. Invalid command usage exits with status 2.
+
+The optional run directory holds a durable checkpoint and stage directories.
+Stage `status.json` files record outcomes and attempts. Codergen stages also
+save `prompt.md` and `response.md`. Resume continues from the last saved
+transition, including any scheduled retry. An interrupted handler can run again
+if its transition was still pending. Use the same working directory when
+resuming a run that uses relative file paths. A `loop_restart` edge starts the
+target with fresh context and a new checkpoint under `.restart`.
+
+The CI triage pipeline reads `test.log` and writes `triage.md` in the current
+directory. It recognizes named failures in Go and Intent test output. The
+GitHub Actions test job runs this pipeline if either test step fails.
+
+## Software factory example
+
+The [recipe permission pipeline](factory/recipe-permissions.dot) starts with a
+requirement and an existing HTTP application fixture. Attractor sends the plan
+and baseline policy to the model, compiles the proposed Intent expression, and
+runs independent API and persistence tests. A failed check sends its log to a
+revision stage. The approval gate displays the verified patch, test results,
+and model review. Approval writes `release/candidate.patch` and
+`release/decision.json` under the run directory.
+
+Run from the repository root with Python 3.10 or newer and the provider
+settings below.
+
+```sh
+make build
+./intentc build examples/attractor/cli.intent
+./cli run examples/attractor/factory/recipe-permissions.dot recipe-permission-run
+```
+
+The fixture accepts one Boolean expression over the recipe roles as model
+output. Its trusted adapter inserts that expression into a copy of the policy
+and checks the candidate. The fixture runs the compiled policy from its own
+HTTP handler.
+
+For model stages and human gates, use `input_artifacts="plan/response.md,check/check.log"`
+to declare inputs from completed stages in the same saved run. The runner
+accepts regular UTF-8 files up to 64 KiB each and saves the exact hydrated
+model prompt. Relative references use the original DOT stage ID.
+
+## Pipeline handlers
+
+- Codergen uses `LLM_API_KEY` and a model set through `LLM_API_MODEL`, a DOT
+  attribute, or a model stylesheet. Set `LLM_API_URL` to use another
+  OpenAI-compatible chat-completions endpoint. Prompts can reference `$goal`.
+- Human gates present outgoing edges in declaration order. The operator can
+  enter a number, a shortcut, a label, or `skip`. A configured `timeout` can
+  select the edge target in `human.default_choice`.
+- Parallel stages run branches in declaration order with isolated contexts.
+  The common fan-in consumes their result summaries. Its default ranking uses
+  outcome, score, and node ID. An optional fan-in prompt lets the configured
+  provider choose a successful branch.
+- Tool stages execute the shell command in `tool_command`. Graph attributes
+  such as `handler.review` register a command for nodes with `type=review`.
+  Registered commands can return outcome JSON on stdout. When a run directory
+  is supplied, commands can also write `$ATTRACTOR_STAGE_DIR/status.json`.
+  See the [registered handler fixture](fixtures/custom-handler.dot).
+- Manager stages can supervise a child DOT pipeline and route using
+  `stack.child.*` telemetry. See the [supervisor fixture](fixtures/manager.dot).
+
+## Verification
+
+Run `make test-attractor` for Intent regression tests and native smoke tests.
+Run `make test-attractor-interruption` to check shutdown, resume, and provider
+responses with a localhost server. It also verifies factory revision,
+approval after resume, rejection, and a failed revision using the recipe
+fixture. The suite uses Python 3.10 or newer.
+
+With live provider credentials and a model configured, the same native command
+can run the three-stage provider smoke fixture.
+
+```sh
+./cli run examples/attractor/fixtures/provider-smoke.dot provider-run
+./cli status provider-run
+```
+
+The [conformance plan](../../prds/active/prd-attractor-conformance.md) records
+the scope, evidence, and open verification.

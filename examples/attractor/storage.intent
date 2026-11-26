@@ -1,0 +1,263 @@
+module attractor_run_storage version "0.1.0";
+
+import "engine.intent";
+import "types.intent";
+import "dot.intent";
+import "edge_selection.intent";
+
+extern function lock_directory(path: String, create: Bool) returns Result<Void, String>
+    from "attractor_native::lock_run";
+
+extern function replace_file(path: String, content: String) returns Result<Void, String>
+    from "attractor_native::replace_file";
+
+extern function json_quote(value: String) returns String
+    from "attractor_native::quote";
+
+extern function decode_json_list(value: String) returns Result<Array<String>, String>
+    from "attractor_native::decode_list";
+
+extern function decode_json_map(value: String) returns Result<Array<String>, String>
+    from "attractor_native::decode_string_map";
+
+extern function decode_json_counts(value: String) returns Result<Array<String>, String>
+    from "attractor_native::decode_count_map";
+
+extern function create_stage_directory(root: String, node: String) returns Result<String, String>
+    from "attractor_native::stage_directory";
+
+public entity StoredRun {
+    field source: String;
+    field state: RunState;
+
+    constructor(source: String, state: RunState) {
+        self.source = source;
+        self.state = state;
+    }
+}
+
+public function lock(run_dir: String, create: Bool) returns Result<Void, String> {
+    return lock_directory(run_dir, create);
+}
+
+public function checkpoint_path(run_dir: String) returns String {
+    return run_dir + "/checkpoint.json";
+}
+
+public function stage_path(run_dir: String, node: String) returns Result<String, String> {
+    if run_dir == "" {
+        return Ok("");
+    }
+    return create_stage_directory(run_dir, node);
+}
+
+public function save_prompt(stage_dir: String, prompt: String) returns Result<Void, String> {
+    return replace_file(stage_dir + "/prompt.md", prompt);
+}
+
+// fields alternates names with values that have already been JSON-encoded.
+function encode_object(fields: Array<String>) returns String {
+    let mutable encoded: String = '{'.to_string();
+    let mutable index: Int = 0;
+    while index + 1 < len(fields) {
+        if index > 0 {
+            encoded = encoded + ",";
+        }
+        let key: String = json_quote(fields[index]);
+        encoded = encoded + key + ":" + fields[index + 1];
+        index = index + 2;
+    }
+    return encoded + '}'.to_string();
+}
+
+function encode_map(values: Map<String, String>) returns String {
+    let mutable fields: Array<String> = [];
+    let keys: Array<String> = values.keys();
+    for index in 0..len(keys) {
+        fields.push(keys[index]);
+        fields.push(json_quote(values.get(keys[index], "")));
+    }
+    return encode_object(fields);
+}
+
+function encode_list(values: Array<String>) returns String {
+    let mutable encoded: String = "[";
+    for index in 0..len(values) {
+        if index > 0 {
+            encoded = encoded + ",";
+        }
+        let value: String = json_quote(values[index]);
+        encoded = encoded + value;
+    }
+    return encoded + "]";
+}
+
+public function encode_parallel_result(id: String, result_status: String, score: Int, error_text: String) returns String {
+    let fields: Array<String> = [
+        "id", json_quote(id),
+        "outcome", json_quote(result_status),
+        "score", score.to_string(),
+        "failure_reason", json_quote(error_text)
+    ];
+    return encode_object(fields);
+}
+
+function encode_counts(values: Map<String, Int>) returns String {
+    let mutable fields: Array<String> = [];
+    let keys: Array<String> = values.keys();
+    for index in 0..len(keys) {
+        fields.push(keys[index]);
+        fields.push(values.get(keys[index], 0).to_string());
+    }
+    return encode_object(fields);
+}
+
+function decode_map(text: String) returns Result<Map<String, String>, String> {
+    let fields: Array<String> = decode_json_map(text)?;
+    let mutable map_values: Map<String, String> = [];
+    let mutable index: Int = 0;
+    while index < len(fields) {
+        let key: String = fields[index];
+        let field_text: String = fields[index + 1];
+        map_values.set(key, field_text);
+        index = index + 2;
+    }
+    return Ok(map_values);
+}
+
+function decode_counts(text: String) returns Result<Map<String, Int>, String> {
+    let fields: Array<String> = decode_json_counts(text)?;
+    let mutable counts: Map<String, Int> = [];
+    let mutable index: Int = 0;
+    while index < len(fields) {
+        let key: String = fields[index];
+        let count: Int = attractor_dot.parse_nonnegative_integer(fields[index + 1]);
+        if count < 0 {
+            return Err("invalid retry count for " + key);
+        }
+        counts.set(key, count);
+        index = index + 2;
+    }
+    return Ok(counts);
+}
+
+public function save_outcome(stage_dir: String, outcome: Outcome, attempt: Int) returns Result<Void, String> {
+    let response: Option<String> = outcome.response_text;
+    if response.is_some() {
+        let text: String = match response {
+            Some(content) => content,
+            None => "",
+        };
+        let written: Void = replace_file(stage_dir + "/response.md", text)?;
+    }
+    let name: String = attractor_edge_selection.status_to_string(outcome.status);
+    let fields: Array<String> = [
+        "outcome", json_quote(name),
+        "attempt", attempt.to_string(),
+        "preferred_label", json_quote(outcome.preferred_label),
+        "notes", json_quote(outcome.notes),
+        "failure_reason", json_quote(outcome.failure_reason),
+        "suggested_next_ids", encode_list(outcome.suggested_next_ids),
+        "context_updates", encode_map(outcome.context_updates)
+    ];
+    return replace_file(status_path(stage_dir), encode_object(fields));
+}
+
+public function status_path(stage_dir: String) returns String {
+    return stage_dir + "/status.json";
+}
+
+public function parse_outcome(text: String) returns Result<Outcome, String> {
+    let name: String = field_value(text, "outcome")?;
+    if name != "success" and name != "fail" and name != "retry" and name != "partial_success" and name != "skipped" {
+        return Err("invalid outcome in handler status: " + name);
+    }
+    let mutable parsed_status: StageStatus = Success;
+    if name == "retry" {
+        parsed_status = Retry;
+    } else if name == "fail" {
+        parsed_status = Fail;
+    } else if name == "partial_success" {
+        parsed_status = PartialSuccess;
+    } else if name == "skipped" {
+        parsed_status = Skipped;
+    }
+    let suggested: Array<String> = decode_json_list(optional_field(text, "suggested_next_ids", "[]"))?;
+    let updates: Map<String, String> = decode_map(optional_field(text, "context_updates", '{'.to_string() + '}'.to_string()))?;
+    return Ok(Outcome(parsed_status, optional_field(text, "preferred_label", ""), optional_field(text, "notes", ""), optional_field(text, "failure_reason", ""), suggested, updates));
+}
+
+function optional_field(text: String, key: String, fallback: String) returns String {
+    let value: Option<String> = json_path(text, key);
+    return match value {
+        Some(content) => content,
+        None => fallback,
+    };
+}
+
+public function save(run_dir: String, source: String, state: RunState) returns Result<Void, String> {
+    let timestamp: Int = timestamp_ms();
+    let fields: Array<String> = [
+        "version", "1",
+        "timestamp_ms", timestamp.to_string(),
+        "source", json_quote(source),
+        "current_node", json_quote(state.current_node),
+        "completed_nodes", encode_list(state.completed_nodes),
+        "node_outcomes", encode_map(state.outcomes),
+        "retry_counts", encode_counts(state.retry_counts),
+        "current_attempt", state.current_attempt.to_string(),
+        "retry_at_ms", state.retry_at_ms.to_string(),
+        "context", encode_map(state.context.values),
+        "status", json_quote(state.status),
+        "error", json_quote(state.error)
+    ];
+    return replace_file(checkpoint_path(run_dir), encode_object(fields));
+}
+
+function field_value(checkpoint: String, key: String) returns Result<String, String> {
+    let value: Option<String> = json_path(checkpoint, key);
+    return match value {
+        Some(text) => Ok(text),
+        None => Err("checkpoint is missing " + key),
+    };
+}
+
+public function load(run_dir: String) returns Result<StoredRun, String> {
+    let checkpoint: String = read_file(checkpoint_path(run_dir))?;
+    let schema_version: String = field_value(checkpoint, "version")?;
+    if schema_version != "1" {
+        return Err("unsupported checkpoint version " + schema_version);
+    }
+    let status: String = field_value(checkpoint, "status")?;
+    if status != "running" and status != "success" and status != "failed" and status != "restarting" {
+        return Err("invalid checkpoint status " + status);
+    }
+    let source: String = field_value(checkpoint, "source")?;
+    let current: String = field_value(checkpoint, "current_node")?;
+    let completed_json: String = field_value(checkpoint, "completed_nodes")?;
+    let completed: Array<String> = decode_json_list(completed_json)?;
+    let outcomes_json: String = field_value(checkpoint, "node_outcomes")?;
+    let outcomes: Map<String, String> = decode_map(outcomes_json)?;
+    let counts_json: String = field_value(checkpoint, "retry_counts")?;
+    let counts: Map<String, Int> = decode_counts(counts_json)?;
+    let context_json: String = field_value(checkpoint, "context")?;
+    let context: Map<String, String> = decode_map(context_json)?;
+    let error_message: String = field_value(checkpoint, "error")?;
+    let staged_attempt: Int = optional_count(checkpoint, "current_attempt");
+    let retry_at_ms: Int = optional_count(checkpoint, "retry_at_ms");
+    if staged_attempt < 0 or staged_attempt == 9223372036854775807 or retry_at_ms < 0 or (staged_attempt == 0) != (retry_at_ms == 0) {
+        return Err("invalid checkpoint attempt state");
+    }
+    let mutable state: RunState = RunState(current, completed, outcomes, counts, PipelineContext(context), status, error_message);
+    state.current_attempt = staged_attempt;
+    state.retry_at_ms = retry_at_ms;
+    return Ok(StoredRun(source, state));
+}
+
+function optional_count(checkpoint: String, key: String) returns Int {
+    let value: Option<String> = json_path(checkpoint, key);
+    return match value {
+        Some(text) => attractor_dot.parse_nonnegative_integer(text),
+        None => 0,
+    };
+}

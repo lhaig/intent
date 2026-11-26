@@ -1,5 +1,8 @@
 # Attractor-in-Intent: Development Strategy
 
+The current native CLI and upstream conformance work are tracked in the
+[conformance plan](../../prds/active/prd-attractor-conformance.md).
+
 ## Approach
 
 Attractor (a DOT-based AI pipeline orchestration spec) serves as the primary driver for Intent language development. By implementing the Attractor spec in Intent, we organically discover language gaps that need to be filled — each gap becomes a concrete, motivated roadmap item.

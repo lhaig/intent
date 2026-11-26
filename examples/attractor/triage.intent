@@ -1,0 +1,88 @@
+module attractor_triage version "0.1.0";
+
+import "types.intent";
+
+function failure_name(line: String) returns String {
+    let text: String = line.trim();
+    if text.starts_with("--- FAIL: ") {
+        let tail: String = text[10..len(text)];
+        let parts: Array<String> = tail.split(" (");
+        return parts[0].trim();
+    }
+    if text.starts_with("FAIL   ") or text.starts_with("DIFF   ") {
+        return text[7..len(text)].trim();
+    }
+    return "";
+}
+
+function failing_tests(log: String) returns Array<String> {
+    let mutable names: Array<String> = [];
+    let mutable seen: Map<String, Bool> = [];
+    let lines: Array<String> = log.split("\n");
+    for index in 0..len(lines) {
+        let name: String = failure_name(lines[index]);
+        if name != "" and not seen.contains(name) {
+            names.push(name);
+            seen.set(name, true);
+        }
+    }
+    return names;
+}
+
+function markdown_name(name: String) returns String {
+    let mutable escaped: String = "";
+    let mutable index: Int = 0;
+    while index < len(name) {
+        let character: Char = name[index];
+        if character == '&' {
+            escaped = escaped + "&amp;";
+        } else if character == '<' {
+            escaped = escaped + "&lt;";
+        } else if character == '>' {
+            escaped = escaped + "&gt;";
+        } else if character == '|' or character == '*' or character == '_' or character == '[' or character == ']' or character == '\\' or character.to_codepoint() == 96 {
+            escaped = escaped + "\\" + character.to_string();
+        } else {
+            escaped = escaped + character.to_string();
+        }
+        index = index + 1;
+    }
+    return escaped;
+}
+
+function markdown_report(names: Array<String>) returns String {
+    let mutable report: String = "# CI failure triage\n\n";
+    if len(names) == 0 {
+        return report + "No named test failures found.\n";
+    }
+    report = report + "Named test failures: " + len(names).to_string() + "\n\n";
+    for index in 0..len(names) {
+        report = report + "- " + markdown_name(names[index]) + "\n";
+    }
+    return report;
+}
+
+public function execute(context: PipelineContext) returns Result<Outcome, String> {
+    let input: String = context.get_value("test_log", "");
+    let output: String = context.get_value("triage_report", "");
+    if input == "" or output == "" {
+        return Err("ci.triage requires the test_log and triage_report graph attributes");
+    }
+    let log: String = read_file(input)?;
+    let failures: Array<String> = failing_tests(log);
+    let saved: Void = write_file(output, markdown_report(failures))?;
+    let suggestions: Array<String> = [];
+    let mutable updates: Map<String, String> = [];
+    updates.set("failed_tests", len(failures).to_string());
+    return Ok(Outcome(Success, "", "wrote " + output, "", suggestions, updates));
+}
+
+test "CI triage extracts unique names from Go and Intent failures" {
+    let log: String = "--- FAIL: TestPlan/empty (0.00s)\n  FAIL   exact Result\n  DIFF   callback result\n--- FAIL: TestPlan/empty (0.01s)\nFAIL\n";
+    let names: Array<String> = failing_tests(log);
+    assert_eq(len(names), 3);
+    assert_eq(names[0], "TestPlan/empty");
+    assert_eq(names[1], "exact Result");
+    assert_eq(names[2], "callback result");
+    assert(markdown_report(names).contains("Named test failures: 3"));
+}

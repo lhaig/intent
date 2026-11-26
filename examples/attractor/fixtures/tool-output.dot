@@ -1,0 +1,10 @@
+digraph ToolOutput {
+    start [shape=Mdiamond]
+    run_tool [shape=parallelogram, tool_command="printf triaged"]
+    verify [type=conditional]
+    done [shape=Msquare]
+
+    start -> run_tool
+    run_tool -> verify [condition="context.tool.output=triaged"]
+    verify -> done
+}

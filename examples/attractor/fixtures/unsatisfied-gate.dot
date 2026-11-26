@@ -1,0 +1,7 @@
+digraph CI {
+    start [shape=Mdiamond]
+    triage [shape=box, goal_gate=true]
+    done [shape=Msquare]
+    start -> triage
+    triage -> done [condition="outcome=fail"]
+}

@@ -1,0 +1,25 @@
+module attractor_provider version "0.1.0";
+
+import "handlers.intent";
+import "llm.intent";
+import "retry.intent";
+import "types.intent";
+
+extern function post_completion(url: String, headers: String, body: String, timeout_ms: Int) returns Result<String, String>
+    from "attractor_native::post_completion";
+
+public function native_prompt(node: NodeAttr, prompt: String) returns Result<String, String>
+    requires prompt != ""
+{
+    let request: ProviderRequest = attractor_llm.make_provider_request(prompt, node.llm_model, node.llm_provider, node.reasoning_effort)?;
+    let body: String = post_completion(request.url, request.headers, request.body, node.timeout_ms)?;
+    return attractor_llm.parse_response(body);
+}
+
+public function execute_codergen(node: NodeAttr, prompt: String) returns Outcome {
+    if prompt == "" {
+        return attractor_retry.failed_outcome("codergen handler requires a prompt on node: " + node.id);
+    }
+    let response: Result<String, String> = native_prompt(node, prompt);
+    return attractor_retry.finalize_handler_result(attractor_handlers.codergen_outcome(node.id, response));
+}

@@ -1,56 +1,163 @@
 module attractor_llm version "0.1.0";
 
-// call_llm sends a prompt to an LLM API and returns the response text.
-// Reads LLM_API_KEY and LLM_API_URL from environment variables.
-// Falls back to a simulated response if no API key is configured.
-// Note: headers_json and body_json should be pre-formatted JSON strings.
-public function call_llm(prompt: String, headers_json: String, body_json: String) returns Result<String, String>
-    requires prompt != ""
-{
-    let api_key_opt: Option<String> = env_get("LLM_API_KEY");
-    let has_key: Bool = match api_key_opt {
-        Some(k) => true,
-        None => false,
+function environment(name: String, fallback: String) returns String {
+    let value: Option<String> = env_get(name);
+    return match value {
+        Some(text) => text,
+        None => fallback,
     };
-
-    if not has_key {
-        return Ok("[simulated] LLM response for: " + prompt);
-    }
-
-    let url_opt: Option<String> = env_get("LLM_API_URL");
-    let url: String = match url_opt {
-        Some(u) => u,
-        None => "https://api.openai.com/v1/chat/completions",
-    };
-
-    let resp: Result<String, String> = http_post(url, headers_json, body_json);
-    let resp_ok: Bool = resp.is_ok();
-    if not resp_ok {
-        let err_msg: String = match resp {
-            Ok(s) => s,
-            Err(e) => e,
-        };
-        return Err("HTTP request failed: " + err_msg);
-    }
-
-    let resp_body: String = match resp {
-        Ok(s) => s,
-        Err(e) => e,
-    };
-
-    let content_opt: Option<String> = json_path(resp_body, "choices.0.message.content");
-    let content: String = match content_opt {
-        Some(c) => c,
-        None => "unexpected API response format",
-    };
-
-    return Ok(content);
 }
 
-// call_llm_simple is a convenience wrapper that simulates an LLM call
-// without requiring pre-formatted JSON. Used for testing.
+function quote_json(text: String) returns String {
+    let hex: String = "0123456789abcdef";
+    let mutable value: String = "\"";
+    let mutable index: Int = 0;
+    while index < len(text) {
+        let character: Char = text[index];
+        let code: Int = character.to_codepoint();
+        if character == '"' or character == '\\' {
+            value = value + "\\" + character.to_string();
+        } else if code < 32 {
+            value = value + "\\u00" + hex[code / 16].to_string() + hex[code % 16].to_string();
+        } else {
+            value = value + character.to_string();
+        }
+        index = index + 1;
+    }
+    return value + "\"";
+}
+
+function request_body(model: String, prompt: String, effort: String) returns String {
+    let open: String = '{'.to_string();
+    let close: String = '}'.to_string();
+    let mutable body: String = open + "\"model\":" + quote_json(model) + ",\"messages\":[" + open
+        + "\"role\":\"user\",\"content\":" + quote_json(prompt) + close + "]";
+    if effort != "" {
+        body = body + ",\"reasoning_effort\":" + quote_json(effort);
+    }
+    return body + close;
+}
+
+public function expand_goal(prompt: String, pipeline_goal: String) returns String {
+    let parts: Array<String> = prompt.split("$goal");
+    let mutable expanded: String = "";
+    for index in 0..len(parts) {
+        if index > 0 {
+            expanded = expanded + pipeline_goal;
+        }
+        expanded = expanded + parts[index];
+    }
+    return expanded;
+}
+
+public entity ProviderRequest {
+    field url: String;
+    field headers: String;
+    field body: String;
+
+    constructor(url: String, headers: String, body: String) {
+        self.url = url;
+        self.headers = headers;
+        self.body = body;
+    }
+}
+
+public function make_provider_request(prompt: String, selected_model: String, provider: String, effort: String) returns Result<ProviderRequest, String>
+    requires prompt != ""
+{
+    let token: String = environment("LLM_API_KEY", "");
+    let mutable model: String = environment("LLM_API_MODEL", "");
+    if selected_model != "" {
+        model = selected_model;
+    }
+    if token == "" or model == "" {
+        return Err("codergen requires LLM_API_KEY and LLM_API_MODEL");
+    }
+    let endpoint: String = environment("LLM_API_URL", "");
+    if endpoint == "" and provider != "" and provider != "openai" {
+        return Err("set LLM_API_URL to a compatible endpoint for " + provider);
+    }
+    let mutable url: String = endpoint;
+    if url == "" {
+        url = "https://api.openai.com/v1/chat/completions";
+    }
+    let headers: String = '{'.to_string() + "\"Authorization\":" + quote_json("Bearer " + token)
+        + ",\"Content-Type\":\"application/json\"" + '}'.to_string();
+    return Ok(ProviderRequest(url, headers, request_body(model, prompt, effort)));
+}
+
+public function call_configured_provider(prompt: String, selected_model: String, provider: String, effort: String) returns Result<String, String>
+    requires prompt != ""
+{
+    let configured: Result<ProviderRequest, String> = make_provider_request(prompt, selected_model, provider, effort);
+    return match configured {
+        Ok(request) => call_portable_transport(request),
+        Err(details) => Err(details),
+    };
+}
+
+function call_portable_transport(request: ProviderRequest) returns Result<String, String> {
+    let response: Result<String, String> = http_post(request.url, request.headers, request.body);
+    if response.is_err() {
+        let detail: String = match response {
+            Ok(_) => "",
+            Err(message) => message,
+        };
+        return Err("HTTP request failed: " + detail);
+    }
+    return match response {
+        Ok(body) => parse_response(body),
+        Err(details) => Err(details),
+    };
+}
+
+public function parse_response(body: String) returns Result<String, String> {
+    let code_field: Option<String> = json_path(body, "error.code");
+    let code: String = match code_field {
+        Some(text) => text,
+        None => "",
+    };
+    if code == "429" or code == "rate_limit_exceeded" or code == "server_error" or code == "temporarily_unavailable" {
+        return Err("provider transient error: " + code);
+    }
+    let content: Option<String> = json_path(body, "choices.0.message.content");
+    return match content {
+        Some(text) => Ok(text),
+        None => Err("unexpected API response format"),
+    };
+}
+
+test "a provider response without completion text is an error" {
+    let response: Result<String, String> = parse_response("[]");
+    assert(response.is_err());
+}
+
+test "provider requests escape quotes and control characters in the prompt" {
+    let body: String = request_body("test-model", "a \"quote\"\nand a tab\t", "");
+    let model: Option<String> = json_path(body, "model");
+    let prompt: Option<String> = json_path(body, "messages.0.content");
+    let actual_model: String = match model {
+        Some(text) => text,
+        None => "",
+    };
+    let actual_prompt: String = match prompt {
+        Some(text) => text,
+        None => "",
+    };
+    assert_eq(actual_model, "test-model");
+    assert_eq(actual_prompt, "a \"quote\"\nand a tab\t");
+}
+
+test "goal expansion replaces each goal reference" {
+    assert_eq(expand_goal("$goal and $goal", "fix CI"), "fix CI and fix CI");
+}
+
+// Keep the standalone example usable without provider credentials.
 public function call_llm_simple(prompt: String) returns Result<String, String>
     requires prompt != ""
 {
-    return call_llm(prompt, "", "");
+    if environment("LLM_API_KEY", "") == "" {
+        return Ok("[simulated] LLM response for: " + prompt);
+    }
+    return call_configured_provider(prompt, "", "", "");
 }

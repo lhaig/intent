@@ -1,0 +1,8 @@
+digraph Registered {
+    graph [handler.review="printf '%s' '{\"outcome\":\"success\",\"context_updates\":{\"review.ready\":\"true\"}}' > \"$ATTRACTOR_STAGE_DIR/status.json\""];
+    review [type=review];
+    verify [type=conditional];
+    start -> review;
+    review -> verify [condition="context.review.ready=true"];
+    verify -> end;
+}

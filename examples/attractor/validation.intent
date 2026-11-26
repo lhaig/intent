@@ -1,6 +1,7 @@
 module attractor_validation version "0.1.0";
 
 import "types.intent";
+import "edge_selection.intent";
 
 public function has_exactly_one_start(nodes: Array<NodeAttr>, count: Int) returns Bool
     requires count >= 0
@@ -197,45 +198,63 @@ public function all_nodes_reachable(nodes: Array<NodeAttr>, node_count: Int, edg
     return all_reached;
 }
 
-// Validate the entire graph structure per Attractor spec Section 7.3.
-// Returns Ok(true) if all validations pass, or Err(message) on first failure.
 public function validate_graph(nodes: Array<NodeAttr>, node_count: Int, edges: Array<EdgeAttr>, edge_count: Int) returns Result<Bool, String>
     requires node_count >= 0
     requires edge_count >= 0
 {
+    let issues: Array<Diagnostic> = validate_errors(nodes, node_count, edges, edge_count);
+    if len(issues) > 0 {
+        return Err(issues[0].message);
+    }
+    return Ok(true);
+}
+
+public function validate_errors(nodes: Array<NodeAttr>, node_count: Int, edges: Array<EdgeAttr>, edge_count: Int) returns Array<Diagnostic>
+    requires node_count >= 0
+    requires edge_count >= 0
+{
+    let mutable issues: Array<Diagnostic> = [];
+    let start_idx: Int = find_start_index(nodes, node_count);
+    let exit_idx: Int = find_exit_index(nodes, node_count);
     if not has_exactly_one_start(nodes, node_count) {
-        return Err("Graph must have exactly one start node");
+        issues.push(Diagnostic("start_node", Error, "Graph must have exactly one start node", ""));
+    } else {
+        let start_id: String = nodes[start_idx].id;
+        if not start_has_no_incoming(edges, edge_count, start_id) {
+            issues.push(Diagnostic("start_no_incoming", Error, "Start node must have no incoming edges", start_id));
+        }
+        if not all_nodes_reachable(nodes, node_count, edges, edge_count, start_id) {
+            issues.push(Diagnostic("reachability", Error, "All nodes must be reachable from start", start_id));
+        }
     }
     if not has_exactly_one_exit(nodes, node_count) {
-        return Err("Graph must have exactly one exit node");
+        issues.push(Diagnostic("terminal_node", Error, "Graph must have exactly one exit node", ""));
+    } else if not exit_has_no_outgoing(edges, edge_count, nodes[exit_idx].id) {
+        issues.push(Diagnostic("exit_no_outgoing", Error, "Exit node must have no outgoing edges", nodes[exit_idx].id));
     }
+    for index in 0..edge_count {
+        let edge: EdgeAttr = edges[index];
+        let endpoints: String = edge.from_node + " -> " + edge.to_node;
+        if not node_exists(nodes, node_count, edge.from_node) or not node_exists(nodes, node_count, edge.to_node) {
+            issues.push(edge_diagnostic("edge_target_exists", "All edge endpoints must reference existing nodes: " + endpoints, edge));
+        }
+        let syntax: Result<Bool, String> = attractor_edge_selection.validate_condition(edge.condition);
+        if syntax.is_err() {
+            let message: String = match syntax {
+                Err(details) => details,
+                Ok(_) => "",
+            };
+            issues.push(edge_diagnostic("condition_syntax", "Invalid condition on " + endpoints + ": " + message, edge));
+        }
+    }
+    return issues;
+}
 
-    let start_idx: Int = find_start_index(nodes, node_count);
-    if start_idx == -1 {
-        return Err("Start node not found");
-    }
-    let exit_idx: Int = find_exit_index(nodes, node_count);
-    if exit_idx == -1 {
-        return Err("Exit node not found");
-    }
-
-    if not start_has_no_incoming(edges, edge_count, nodes[start_idx].id) {
-        return Err("Start node must have no incoming edges");
-    }
-    if not exit_has_no_outgoing(edges, edge_count, nodes[exit_idx].id) {
-        return Err("Exit node must have no outgoing edges");
-    }
-    if not all_edge_targets_exist(nodes, node_count, edges, edge_count) {
-        return Err("All edge endpoints must reference existing nodes");
-    }
-    if not decision_nodes_valid(nodes, node_count, edges, edge_count) {
-        return Err("Decision nodes must have at least 2 outgoing edges");
-    }
-    if not all_nodes_reachable(nodes, node_count, edges, edge_count, nodes[start_idx].id) {
-        return Err("All nodes must be reachable from start");
-    }
-
-    return Ok(true);
+function edge_diagnostic(rule: String, message: String, edge: EdgeAttr) returns Diagnostic {
+    let mutable diagnostic: Diagnostic = Diagnostic(rule, Error, message, "");
+    diagnostic.edge_from = edge.from_node;
+    diagnostic.edge_to = edge.to_node;
+    return diagnostic;
 }
 
 // --- Warning lint rules ---
@@ -263,7 +282,7 @@ public function goal_gate_has_retry(nodes: Array<NodeAttr>, node_count: Int) ret
     let mutable diagnostics: Array<Diagnostic> = [];
     for i in 0..node_count {
         if nodes[i].goal_gate == true {
-            if nodes[i].retry_target == "" {
+            if nodes[i].retry_target == "" and nodes[i].fallback_retry_target == "" {
                 diagnostics.push(Diagnostic("goal_gate_has_retry", Warning, "goal_gate node missing retry_target", nodes[i].id));
             }
         }
@@ -277,7 +296,7 @@ public function prompt_on_llm_nodes(nodes: Array<NodeAttr>, node_count: Int) ret
 {
     let mutable diagnostics: Array<Diagnostic> = [];
     for i in 0..node_count {
-        if nodes[i].node_type.contains("codegen") {
+        if attractor_types.resolved_handler_type(nodes[i]) == "codergen" and nodes[i].handler_command == "" {
             if nodes[i].prompt == "" {
                 diagnostics.push(Diagnostic("prompt_on_llm_nodes", Warning, "codegen node missing prompt", nodes[i].id));
             }
@@ -293,23 +312,8 @@ public function type_known(nodes: Array<NodeAttr>, node_count: Int) returns Arra
     let mutable diagnostics: Array<Diagnostic> = [];
     for i in 0..node_count {
         let t: String = nodes[i].node_type;
-        if t != "" and t != "start" and t != "exit" and t != "codegen" and t != "conditional" and t != "tool" {
+        if t != "" and nodes[i].handler_command == "" and not attractor_types.known_handler_type(t) {
             diagnostics.push(Diagnostic("type_known", Warning, "unknown node_type: " + t, nodes[i].id));
-        }
-    }
-    return diagnostics;
-}
-
-public function condition_syntax(edges: Array<EdgeAttr>, edge_count: Int) returns Array<Diagnostic>
-    requires edge_count >= 0
-    ensures true
-{
-    let mutable diagnostics: Array<Diagnostic> = [];
-    for i in 0..edge_count {
-        if edges[i].condition != "" {
-            if not edges[i].condition.contains("=") {
-                diagnostics.push(Diagnostic("condition_syntax", Warning, "condition missing '=' operator: " + edges[i].condition, edges[i].from_node));
-            }
         }
     }
     return diagnostics;
@@ -340,11 +344,6 @@ public function validate_warnings(nodes: Array<NodeAttr>, node_count: Int, edges
     let r4: Array<Diagnostic> = type_known(nodes, node_count);
     for i in 0..len(r4) {
         all.push(r4[i]);
-    }
-
-    let r5: Array<Diagnostic> = condition_syntax(edges, edge_count);
-    for i in 0..len(r5) {
-        all.push(r5[i]);
     }
 
     return all;

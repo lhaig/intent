@@ -36,6 +36,14 @@ test:
 test-v:
 	go test ./... -v -timeout 30s
 
+.PHONY: test-attractor test-attractor-interruption
+test-attractor: build
+	./intentc test --all-targets examples/attractor/engine.intent
+	./examples/attractor/smoke-test.sh $(ATTRACTOR_SMOKE_ARGS)
+
+test-attractor-interruption: build
+	./examples/attractor/smoke-test.sh --interruption
+
 # Clean build artifacts
 clean:
 	rm -f intentc

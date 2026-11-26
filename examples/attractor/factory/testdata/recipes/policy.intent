@@ -1,0 +1,29 @@
+module recipe_policy version "0.1.0";
+
+function can_read_recipe(role: String) returns Bool
+    ensures result == (role == "owner" or role == "editor" or role == "viewer")
+{
+    return role == "owner" or role == "editor" or role == "viewer";
+}
+
+function can_edit_recipe(role: String) returns Bool
+    ensures not result or (role == "owner" or role == "editor")
+{
+    return role == "owner";
+}
+
+entry function main() returns Int {
+    let arguments: Array<String> = args();
+    if len(arguments) != 3 {
+        return 2;
+    }
+    let operation: String = arguments[1];
+    let role: String = arguments[2];
+    if operation == "read" and can_read_recipe(role) {
+        return 0;
+    }
+    if operation == "edit" and can_edit_recipe(role) {
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,116 @@
+module attractor_human version "0.1.0";
+
+import "dot.intent";
+import "edge_selection.intent";
+import "interviewer.intent";
+import "types.intent";
+import "retry.intent";
+
+extern function read_answer(question: String, timeout_ms: Int) returns Result<Option<String>, String>
+    from "attractor_native::read_answer";
+
+function choice_label(edge: EdgeAttr) returns String {
+    if edge.label != "" {
+        return edge.label;
+    }
+    return edge.to_node;
+}
+
+function accelerator(label: String) returns String {
+    let text: String = label.trim().to_lowercase();
+    if text == "" {
+        return "";
+    }
+    if len(text) >= 3 and text[0] == '[' and text[2] == ']' {
+        return text[1..2];
+    }
+    return text[0..1];
+}
+
+function submitted_choice(answer: String, edges: Array<EdgeAttr>) returns Int {
+    let reply: String = answer.trim().to_lowercase();
+    let number: Int = attractor_dot.parse_nonnegative_integer(reply);
+    if number >= 1 and number <= len(edges) {
+        return number - 1;
+    }
+    for index in 0..len(edges) {
+        let label: String = choice_label(edges[index]);
+        if reply != "" and (reply == accelerator(label) or reply == attractor_edge_selection.normalize_label(label)) {
+            return index;
+        }
+    }
+    return 0;
+}
+
+public function ask(graph: PipelineGraph, node: NodeAttr, artifacts: String) returns Outcome {
+    let outgoing: Array<EdgeAttr> = attractor_edge_selection.edges_from_node(graph.edges, len(graph.edges), node.id);
+    if len(outgoing) == 0 {
+        return attractor_retry.failed_outcome("no outgoing edges for human gate");
+    }
+    let mutable options: Array<String> = [];
+    for index in 0..len(outgoing) {
+        options.push(choice_label(outgoing[index]));
+    }
+    let question: Question = Question(node.label + artifacts, MultipleChoice, options, node.id, node.timeout_ms);
+    emit_event("human_input_requested", node.id);
+    let answered: Result<Answer, String> = ask_console(question);
+    if answered.is_err() {
+        let detail: String = match answered {
+            Ok(_) => "",
+            Err(message) => message,
+        };
+        return attractor_retry.failed_outcome(detail);
+    }
+    let answer: Answer = match answered {
+        Ok(value) => value,
+        Err(_) => Answer(AnswerSkipped, ""),
+    };
+    let expired: Bool = match answer.kind { TimedOut => true, _ => false, };
+    if expired {
+        emit_event("human_input_timed_out", node.id);
+        return timed_out(node, outgoing);
+    }
+    let skipped: Bool = match answer.kind { AnswerSkipped => true, _ => false, };
+    if skipped {
+        return attractor_retry.failed_outcome("human skipped interaction");
+    }
+    let index: Int = submitted_choice(answer.text, outgoing);
+    return selected_answer(node, outgoing[index]);
+}
+
+public function ask_console(question: Question) returns Result<Answer, String> {
+    let received: Option<String> = read_answer(attractor_interviewer.render_question(question), question.timeout_ms)?;
+    let answer: Answer = match received {
+        Some(text) => terminal_answer(text),
+        None => Answer(TimedOut, ""),
+    };
+    return Ok(answer);
+}
+
+function terminal_answer(text: String) returns Answer {
+    if text.trim().to_lowercase() == "skip" {
+        return Answer(AnswerSkipped, "");
+    }
+    return Answer(Submitted, text);
+}
+
+function timed_out(node: NodeAttr, outgoing: Array<EdgeAttr>) returns Outcome {
+    for edge in outgoing {
+        if edge.to_node == node.human_default_choice {
+            return selected_answer(node, edge);
+        }
+    }
+    let mutable timeout: Outcome = attractor_retry.failed_outcome("human input timed out");
+    timeout.status = Retry;
+    return timeout;
+}
+
+function selected_answer(node: NodeAttr, edge: EdgeAttr) returns Outcome {
+    let label: String = choice_label(edge);
+    let suggestions: Array<String> = [edge.to_node];
+    let mutable context_updates: Map<String, String> = [];
+    context_updates.set("human.gate.selected", accelerator(label));
+    context_updates.set("human.gate.label", label[0..len(label)]);
+    emit_event("human_input_received", node.id);
+    return Outcome(Success, label, "", "", suggestions, context_updates);
+}

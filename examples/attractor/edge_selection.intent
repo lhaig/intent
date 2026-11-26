@@ -2,9 +2,18 @@ module attractor_edge_selection version "0.1.0";
 
 import "types.intent";
 
-// Normalize a label by trimming whitespace and converting to lowercase.
 public function normalize_label(label: String) returns String {
-    return label.trim().to_lowercase();
+    let trimmed: String = label.trim().to_lowercase();
+    if len(trimmed) >= 4 and trimmed[0] == '[' and trimmed[2] == ']' and trimmed[3].is_whitespace() {
+        return trimmed[4..len(trimmed)].trim();
+    }
+    if len(trimmed) >= 3 and trimmed[1] == ')' and trimmed[2].is_whitespace() {
+        return trimmed[3..len(trimmed)].trim();
+    }
+    if len(trimmed) >= 4 and trimmed[1].is_whitespace() and trimmed[2] == '-' and trimmed[3].is_whitespace() {
+        return trimmed[4..len(trimmed)].trim();
+    }
+    return trimmed;
 }
 
 // Collect all edges originating from node_id.
@@ -24,82 +33,259 @@ public function edges_from_node(edges: Array<EdgeAttr>, edge_count: Int, node_id
     return collected;
 }
 
-// Evaluate a single condition clause of the form: clause_key clause_op clause_value
-// Supported clause_key values: "outcome", "preferred_label", context map keys
-// Supported clause_op values: "=", "!="
+entity Clause {
+    field key: String;
+    field operator_text: String;
+    field expected: String;
+
+    constructor(key: String, operator_text: String, expected: String) {
+        self.key = key;
+        self.operator_text = operator_text;
+        self.expected = expected;
+    }
+}
+
+function is_digit(character: Char) returns Bool {
+    return character.to_codepoint() >= 48 and character.to_codepoint() <= 57;
+}
+
+function starts_identifier(character: Char) returns Bool {
+    let point: Int = character.to_codepoint();
+    return character == '_' or (point >= 65 and point <= 90) or (point >= 97 and point <= 122);
+}
+
+function valid_key(key: String) returns Bool {
+    let parts: Array<String> = key.split(".");
+    for part in parts {
+        if len(part) == 0 or not starts_identifier(part[0]) {
+            return false;
+        }
+        for index in 1..len(part) {
+            if not starts_identifier(part[index]) and not is_digit(part[index]) {
+                return false;
+            }
+        }
+    }
+    return key != "";
+}
+
+function read_literal(raw: String) returns Result<String, String> {
+    if raw == "" {
+        return Err("expected a comparison value");
+    }
+    if raw[0] == '"' {
+        let mutable parsed: String = "";
+        let mutable escaped: Bool = false;
+        for index in 1..len(raw) {
+            let character: Char = raw[index];
+            if escaped {
+                if character == 'n' {
+                    parsed = parsed + "\n";
+                } else if character == 't' {
+                    parsed = parsed + "\t";
+                } else if character == 'r' {
+                    parsed = parsed + "\r";
+                } else {
+                    parsed = parsed + character.to_string();
+                }
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                if index + 1 == len(raw) {
+                    return Ok(parsed);
+                }
+                return Err("unexpected text after quoted value");
+            } else {
+                parsed = parsed + character.to_string();
+            }
+        }
+        return Err("unterminated quoted value");
+    }
+
+    if starts_identifier(raw[0]) {
+        for index in 1..len(raw) {
+            let character: Char = raw[index];
+            if not starts_identifier(character) and not is_digit(character) and character != '.' and character != ':' and character != '-' {
+                return Err("invalid bare value " + raw);
+            }
+        }
+        return Ok(raw);
+    }
+    let mutable begin: Int = 0;
+    if raw[0] == '-' {
+        begin = 1;
+    }
+    if begin == len(raw) {
+        return Err("invalid integer value " + raw);
+    }
+    for index in begin..len(raw) {
+        if not is_digit(raw[index]) {
+            return Err("invalid comparison value " + raw);
+        }
+    }
+    return Ok(raw);
+}
+
+function parse_clause(text: String) returns Result<Clause, String> {
+    let mutable cursor: Int = 0;
+    while cursor < len(text) and text[cursor] != '=' and text[cursor] != '!' {
+        cursor = cursor + 1;
+    }
+    let key: String = text[0..cursor].trim();
+    if not valid_key(key) {
+        return Err("invalid condition key " + key);
+    }
+    if cursor == len(text) {
+        return Ok(Clause(key, "", ""));
+    }
+    let mutable operator_text: String = "=";
+    if text[cursor] == '!' {
+        if cursor + 1 >= len(text) or text[cursor + 1] != '=' {
+            return Err("expected != in condition");
+        }
+        operator_text = "!=";
+        cursor = cursor + 1;
+    }
+    let literal: Result<String, String> = read_literal(text[cursor + 1..len(text)].trim());
+    return match literal {
+        Ok(expected) => Ok(Clause(key, operator_text, expected)),
+        Err(message) => Err(message),
+    };
+}
+
+function parse_condition(source: String) returns Result<Array<Clause>, String> {
+    let mutable clauses: Array<Clause> = [];
+    if source.trim() == "" {
+        return Ok(clauses);
+    }
+    let mutable start: Int = 0;
+    let mutable cursor: Int = 0;
+    let mutable quoted: Bool = false;
+    let mutable escaped: Bool = false;
+    while cursor <= len(source) {
+        if cursor == len(source) or (not quoted and source[cursor] == '&') {
+            let parsed: Result<Clause, String> = parse_clause(source[start..cursor]);
+            let message: String = match parsed {
+                Ok(clause) => "",
+                Err(detail) => detail,
+            };
+            if parsed.is_err() {
+                return Err(message);
+            }
+            let missing: Clause = Clause("", "", "");
+            let clause: Clause = match parsed {
+                Ok(value) => value,
+                Err(_) => missing,
+            };
+            clauses.push(clause);
+            if cursor == len(source) {
+                break;
+            }
+            if cursor + 1 >= len(source) or source[cursor + 1] != '&' {
+                return Err("expected && between clauses");
+            }
+            cursor = cursor + 2;
+            start = cursor;
+            continue;
+        }
+        let character: Char = source[cursor];
+        if escaped {
+            escaped = false;
+        } else if quoted and character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            quoted = not quoted;
+        }
+        cursor = cursor + 1;
+    }
+    return Ok(clauses);
+}
+
+public function validate_condition(source: String) returns Result<Bool, String> {
+    let parsed: Result<Array<Clause>, String> = parse_condition(source);
+    return match parsed {
+        Ok(_) => Ok(true),
+        Err(message) => Err(message),
+    };
+}
+
+public function is_failure_condition(source: String) returns Bool {
+    let parsed: Result<Array<Clause>, String> = parse_condition(source);
+    return match parsed {
+        Ok(clauses) => len(clauses) == 1 and clauses[0].key == "outcome" and clauses[0].operator_text == "=" and clauses[0].expected == "fail",
+        Err(_) => false,
+    };
+}
+
+function resolve_key(key: String, outcome_status: String, preferred_label: String, context: Map<String, String>) returns String {
+    if key == "outcome" {
+        return outcome_status;
+    }
+    if key == "preferred_label" {
+        return preferred_label;
+    }
+    if key.starts_with("context.") and not context.contains(key) {
+        return context.get(key[8..len(key)], "");
+    }
+    return context.get(key, "");
+}
+
 public function evaluate_clause(clause_key: String, clause_op: String, clause_value: String, outcome_status: String, preferred_label: String, context: Map<String, String>) returns Bool {
-    if clause_key == "outcome" {
-        if clause_op == "=" {
-            return outcome_status == clause_value;
-        }
-        if clause_op == "!=" {
-            return outcome_status != clause_value;
-        }
-        return false;
+    let value: String = resolve_key(clause_key, outcome_status, preferred_label, context);
+    if clause_op == "!=" {
+        return value != clause_value;
     }
-    if clause_key == "preferred_label" {
-        if clause_op == "=" {
-            return preferred_label == clause_value;
-        }
-        if clause_op == "!=" {
-            return preferred_label != clause_value;
-        }
-        return false;
+    if clause_op == "=" {
+        return value == clause_value;
     }
-    // Look up key in context map
-    if context.contains(clause_key) {
-        let ctx_val: String = context.get(clause_key, "");
-        if clause_op == "=" {
-            return ctx_val == clause_value;
-        }
-        if clause_op == "!=" {
-            return ctx_val != clause_value;
-        }
-    }
-    return false;
+    return clause_op == "" and value != "";
 }
 
-// Parse a single condition clause dynamically using string methods.
-// Supported forms: "key=value", "key!=value"
+function matches_clauses(clauses: Array<Clause>, outcome_status: String, preferred_label: String, context: Map<String, String>) returns Bool {
+    for clause in clauses {
+        if not evaluate_clause(clause.key, clause.operator_text, clause.expected, outcome_status, preferred_label, context) {
+            return false;
+        }
+    }
+    return len(clauses) > 0;
+}
+
 public function parse_and_evaluate_clause(clause: String, outcome_status: String, preferred_label: String, context: Map<String, String>) returns Bool {
-    let trimmed: String = clause.trim();
-
-    // Check for "!=" operator first (before "=" to avoid partial match)
-    if trimmed.contains("!=") {
-        let parts: Array<String> = trimmed.split("!=");
-        if len(parts) == 2 {
-            return evaluate_clause(parts[0].trim(), "!=", parts[1].trim(), outcome_status, preferred_label, context);
-        }
-        return false;
-    }
-
-    // Check for "=" operator
-    if trimmed.contains("=") {
-        let parts: Array<String> = trimmed.split("=");
-        if len(parts) == 2 {
-            return evaluate_clause(parts[0].trim(), "=", parts[1].trim(), outcome_status, preferred_label, context);
-        }
-        return false;
-    }
-
-    // No recognized operator
-    return false;
+    let parsed: Result<Array<Clause>, String> = parse_condition(clause);
+    return match parsed {
+        Ok(clauses) => matches_clauses(clauses, outcome_status, preferred_label, context),
+        Err(_) => false,
+    };
 }
 
-// Evaluate whether an edge's condition matches the current outcome and preferred label.
-// Unconditional edges (empty condition string) always return false here; they are
-// handled separately in the highest-weight step.
-// Supports single-clause conditions parsed dynamically using string split.
+// The fallback steps handle unconditional edges separately.
 public function edge_matches_condition(edge: EdgeAttr, outcome_status: String, preferred_label: String, context: Map<String, String>) returns Bool {
-    if edge.condition == "" {
-        return false;
-    }
-
-    // Dynamic single-clause parsing using string methods.
     return parse_and_evaluate_clause(edge.condition, outcome_status, preferred_label, context);
 }
 
-// Step 1: Find the index of the first edge whose condition matches.
+public function evaluate_condition(source: String, outcome_status: String, preferred_label: String, context: Map<String, String>) returns Bool {
+    return source.trim() == "" or parse_and_evaluate_clause(source, outcome_status, preferred_label, context);
+}
+
+public function lexical_before(left: String, right: String) returns Bool {
+    let mutable index: Int = 0;
+    while index < len(left) and index < len(right) {
+        let a: Int = left[index].to_codepoint();
+        let b: Int = right[index].to_codepoint();
+        if a != b {
+            return a < b;
+        }
+        index = index + 1;
+    }
+    return len(left) < len(right);
+}
+
+function outranks(candidate: EdgeAttr, incumbent: EdgeAttr) returns Bool {
+    return candidate.weight > incumbent.weight or (candidate.weight == incumbent.weight and lexical_before(candidate.to_node, incumbent.to_node));
+}
+
+// Step 1: Find the highest-ranked edge whose condition matches.
 // Returns the index into `edges`, or -1 if no edge matches.
 public function find_condition_matched_edge(edges: Array<EdgeAttr>, edge_count: Int, outcome_status: String, preferred_label: String, context: Map<String, String>) returns Int
     requires edge_count >= 0
@@ -109,8 +295,9 @@ public function find_condition_matched_edge(edges: Array<EdgeAttr>, edge_count: 
     let mutable found_idx: Int = -1;
     for i in 0..edge_count {
         if edge_matches_condition(edges[i], outcome_status, preferred_label, context) {
-            found_idx = i;
-            break;
+            if found_idx < 0 or outranks(edges[i], edges[found_idx]) {
+                found_idx = i;
+            }
         }
     }
     return found_idx;
@@ -125,9 +312,10 @@ public function find_preferred_label_edge(edges: Array<EdgeAttr>, edge_count: In
     if preferred_label == "" {
         return -1;
     }
+    let label: String = normalize_label(preferred_label);
     let mutable found_idx: Int = -1;
     for i in 0..edge_count {
-        if edges[i].label == preferred_label {
+        if edges[i].condition == "" and normalize_label(edges[i].label) == label {
             found_idx = i;
             break;
         }
@@ -142,35 +330,27 @@ public function find_suggested_next_edge(edges: Array<EdgeAttr>, edge_count: Int
     requires suggested_count >= 0
     ensures result >= -1
 {
-    let mutable found_idx: Int = -1;
-    for i in 0..edge_count {
-        for j in 0..suggested_count {
-            if edges[i].to_node == suggested_next_ids[j] {
-                found_idx = i;
-                break;
+    for j in 0..suggested_count {
+        for i in 0..edge_count {
+            if edges[i].condition == "" and edges[i].to_node == suggested_next_ids[j] {
+                return i;
             }
         }
-        if found_idx >= 0 {
-            break;
-        }
     }
-    return found_idx;
+    return -1;
 }
 
 // Steps 4 & 5: Among unconditional edges, find the one with the highest weight.
-// First-encountered highest-weight edge wins (lexical tiebreak requires string
-// lt/gt comparison not yet available in Intent).
+// Ties use the destination ID in lexical order.
 // Returns -1 if no unconditional edges exist.
 public function find_highest_weight_edge(edges: Array<EdgeAttr>, edge_count: Int) returns Int
     requires edge_count >= 0
     ensures result >= -1
 {
     let mutable best_idx: Int = -1;
-    let mutable best_weight: Int = -1;
     for i in 0..edge_count {
         if edges[i].is_unconditional() {
-            if edges[i].weight > best_weight {
-                best_weight = edges[i].weight;
+            if best_idx < 0 or outranks(edges[i], edges[best_idx]) {
                 best_idx = i;
             }
         }
@@ -197,9 +377,9 @@ public function status_to_string(status: StageStatus) returns String {
 //   2. Preferred label match
 //   3. Suggested next IDs
 //   4. Highest weight among unconditional edges
-//   5. Lexical tiebreak (simplified: first-wins for equal weights)
+//   5. Lexical tiebreak by target node ID
 //
-// Returns the index into `edges` of the selected edge, or -1 if edge_count == 0.
+// Returns the selected edge index, or -1 if no edge is eligible.
 public function select_edge(edges: Array<EdgeAttr>, edge_count: Int, outcome_status: String, preferred_label: String, suggested_next_ids: Array<String>, suggested_count: Int, context: Map<String, String>) returns Int
     requires edge_count >= 0
     requires suggested_count >= 0
@@ -234,12 +414,51 @@ public function select_edge(edges: Array<EdgeAttr>, edge_count: Int, outcome_sta
         return step4;
     }
 
-    // Fallback: first edge.
-    return 0;
+    return -1;
 }
 
 intent "Deterministic edge selection" {
     goal: "Edge selection follows Attractor spec Section 3.3 priority order";
     guarantee: "Given the same inputs, edge selection always produces the same result";
     verified_by: [select_edge.ensures, find_condition_matched_edge.ensures, find_preferred_label_edge.ensures, find_suggested_next_edge.ensures, find_highest_weight_edge.ensures];
+}
+
+test "unmatched conditions are never selected by label or fallback" {
+    let edges: Array<EdgeAttr> = [EdgeAttr("start", "done", "next", "outcome=fail", 1, false)];
+    let suggestions: Array<String> = ["done"];
+    let context: Map<String, String> = [];
+    assert_eq(select_edge(edges, len(edges), "success", "next", suggestions, len(suggestions), context), -1);
+}
+
+test "matching conditions use weight then lexical target order" {
+    let edges: Array<EdgeAttr> = [
+        EdgeAttr("start", "low", "", "outcome=success", 1, false),
+        EdgeAttr("start", "zeta", "", "outcome=success", 2, false),
+        EdgeAttr("start", "alpha", "", "outcome=success && context.review=ready", 2, false)
+    ];
+    let mutable context: Map<String, String> = [];
+    context.set("review", "ready");
+    let suggestions: Array<String> = [];
+    assert_eq(select_edge(edges, len(edges), "success", "", suggestions, 0, context), 2);
+}
+
+test "unconditional labels are normalized and suggestions preserve order" {
+    let edges: Array<EdgeAttr> = [
+        EdgeAttr("start", "low", "[Y] Keep Going", "", 0, false),
+        EdgeAttr("start", "high", "", "", 0, false)
+    ];
+    let suggestions: Array<String> = ["high", "low"];
+    let context: Map<String, String> = [];
+    assert_eq(select_edge(edges, len(edges), "success", "keep going", suggestions, len(suggestions), context), 0);
+    assert_eq(select_edge(edges, len(edges), "success", "", suggestions, len(suggestions), context), 1);
+}
+
+test "conditions handle quoted operators, context paths, and missing keys" {
+    let mutable context: Map<String, String> = [];
+    context.set("context.review.label", "a=b && c");
+    context.set("review.label", "other");
+    assert(parse_and_evaluate_clause("context.review.label=\"a=b && c\" && context.missing=\"\"", "success", "", context));
+    assert(parse_and_evaluate_clause("context.missing!=yes", "success", "", context));
+    assert(parse_and_evaluate_clause("preferred_label=\"Try \\\"again\\\"\"", "success", "Try \"again\"", context));
+    assert(is_failure_condition("outcome = \"fail\""));
 }

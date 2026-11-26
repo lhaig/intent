@@ -64,7 +64,7 @@ impl Handler for ConditionalHandler {
 }
 
 // CodergenHandler (spec 4.5): Executes LLM-based code generation.
-// Requires a prompt on the node. Simulates execution and sets last_executed context update.
+// Executes the configured backend and keeps the response for the stage artifacts.
 public entity CodergenHandler {
     field name: String;
 
@@ -78,18 +78,68 @@ impl Handler for CodergenHandler {
         if node.prompt == "" {
             return Err("codergen handler requires a prompt on node: " + node.id);
         }
-        let mutable empty_ids: Array<String> = [];
-        let mutable updates: Map<String, String> = [];
-        updates.set("last_executed", node.id);
-
-        // Use LLM API if available, otherwise simulate
-        let llm_result: Result<String, String> = attractor_llm.call_llm_simple(node.prompt);
-        let response_note: String = match llm_result {
-            Ok(r) => "codergen handler: " + r,
-            Err(e) => "codergen handler: LLM call failed",
-        };
-        return Ok(Outcome(Success, "", response_note, "", empty_ids, updates));
+        let llm_result: Result<String, String> = request_completion(node, context);
+        return codergen_outcome(node.id, llm_result);
     }
+}
+
+function request_completion(node: NodeAttr, context: PipelineContext) returns Result<String, String> {
+    let expanded: String = resolve_prompt(node, context);
+    if expanded == "" {
+        return Err("codergen prompt is empty after goal expansion");
+    }
+    if context.get_value("attractor.provider", "") == "configured" {
+        return attractor_llm.call_configured_provider(expanded, node.llm_model, node.llm_provider, node.reasoning_effort);
+    }
+    return attractor_llm.call_llm_simple(expanded);
+}
+
+public function resolve_prompt(node: NodeAttr, context: PipelineContext) returns String {
+    if node.prompt_expanded {
+        return node.prompt;
+    }
+    return attractor_llm.expand_goal(node.prompt, context.get_value("goal", ""));
+}
+
+function saved_response(text: String) returns Option<String> {
+    return Some(text);
+}
+
+public function codergen_outcome(node_id: String, response: Result<String, String>) returns Result<Outcome, String> {
+    if response.is_err() {
+        let detail: String = match response {
+            Ok(_) => "",
+            Err(message) => message,
+        };
+        return Err("LLM call failed for " + node_id + ": " + detail);
+    }
+    let mutable empty_ids: Array<String> = [];
+    let mutable updates: Map<String, String> = [];
+    updates.set("last_executed", node_id);
+    let text: String = match response {
+        Ok(content) => content,
+        Err(_) => "",
+    };
+    let mutable snippet: String = text[0..len(text)];
+    if len(text) > 200 {
+        snippet = text[0..200];
+    }
+    updates.set("last_response", snippet);
+    let mutable outcome: Outcome = Outcome(Success, "", "codergen stage completed", "", empty_ids, updates);
+    outcome.response_text = saved_response(text);
+    return Ok(outcome);
+}
+
+test "codergen surfaces a provider failure instead of recording success" {
+    let failure: Result<String, String> = Err("provider timed out");
+    let response: Result<Outcome, String> = codergen_outcome("triage", failure);
+    assert(response.is_err());
+    let message: String = match response {
+        Ok(_) => "",
+        Err(details) => details,
+    };
+    assert(message.contains("triage"));
+    assert(message.contains("provider timed out"));
 }
 
 // ToolHandler (spec 4.10): Executes external tool commands.
@@ -116,16 +166,17 @@ public function resolve_handler(node: NodeAttr) returns HandlerKind
     requires node.id != ""
     ensures true
 {
-    if node.is_start() {
+    let selected: String = attractor_types.resolved_handler_type(node);
+    if selected == "start" {
         return StartKind;
     }
-    if node.is_exit() {
+    if selected == "exit" {
         return ExitKind;
     }
-    if node.node_type == "conditional" or node.is_decision() {
+    if selected == "conditional" {
         return ConditionalKind;
     }
-    if node.node_type == "tool" {
+    if selected == "tool" {
         return ToolKind;
     }
     return CodergenKind;

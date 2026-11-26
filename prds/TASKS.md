@@ -16,6 +16,34 @@ Resuming? Read [NEXT-STEPS.md](NEXT-STEPS.md) first.
 | [Phase 58 checker parity](backlog/prd-phase-58-checker-parity-tail.md) | DONE | `make diff-checker` matches 116 inputs, including a multi-file package fixture. `make selfcheck-checker` matches all 15 core toolchain modules. |
 | [Versioned package registry](../docs/decisions/0062-versioned-http-package-registry.md) | DONE | The CLI integration test exercises transitive installs, pinned releases, upgrades, vendoring, and offline builds. |
 
+## Application backlog
+
+| Task | Status | Scope |
+|---|---|---|
+| [Attractor pipeline runner](active/prd-attractor-conformance.md) | VERIFIED LOCALLY | Native CI triage, recovery, and handler workflows verified. Hosted CI and live provider verification remain open. |
+| [Attractor software factory](active/prd-attractor-conformance.md#software-factory-acceptance) | VERIFIED LOCALLY | Tested requirement-to-patch workflow with compile and API checks, model revision, and resumable human approval. |
+
+### Shared recipe book
+
+Pick this up after the Attractor CI triage CLI is usable on Intent’s own CI.
+
+Build a multi-user recipe book where household members can share a cookbook,
+add and edit recipes, scale servings, and generate a shared shopping list.
+A coding assistant writes the app’s `.intent` source for recipe and permission
+rules, and the Intent compiler produces runnable code. Use a web framework for
+sign-in, storage, and the interface.
+
+Start AI-assisted import with pasted recipe text. An LLM proposes ingredients,
+quantities, and steps. Intent validates the draft with the same rules used for
+manual entry, and a user with edit access reviews it before saving.
+
+The first milestone is for two people to plan meals in one shared cookbook and
+take one shopping list to the store. Check that viewers cannot save changes,
+scaling preserves ingredient ratios, and the list combines only compatible units.
+
+Commit the changes for each implementation milestone once its acceptance
+checks pass.
+
 ## Phase 40A.2: Stage2 Comment Preservation — COMPLETE (2026-06-15)
 
 Closes the comment-preservation half of the byte-equal self-format gate for the

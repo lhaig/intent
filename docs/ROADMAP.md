@@ -24,6 +24,8 @@ Milestones 1-9 are complete — the toolchain self-hosts and bootstraps as a pro
 | **Verification-aware contract stripping** (`--strip-contracts=verified`) | Next ADR | [ADR 0033](decisions/0033-release-flag-strip-policy.md) |
 | **LSP gaps** — method/field references, cross-module name disambiguation | Deferred | Phases 24-25 below |
 | **Async handler integration** (Attractor driver) | Deferred stretch goal | Driving Example below |
+| **Attractor pipeline runner and CI triage CLI** | Implemented and verified locally | [Conformance plan](../prds/active/prd-attractor-conformance.md) |
+| **Shared recipe book with AI-assisted import** | Backlog, after the Attractor CI triage CLI | [Application backlog](../prds/TASKS.md#shared-recipe-book) |
 
 Research directions (explorations, not committed goals) live in `prds/research/`:
 agent-interface, contract-integrity, counterexample-driven-repair, verification-trust-manifest.
@@ -569,7 +571,7 @@ Scoped in [ADR 0032](decisions/0032-lsp-v1-surface.md) (revised in Phase 19); im
 
 The Attractor pipeline orchestration spec (`examples/attractor/`) serves as the primary driver for language development. By implementing the spec in Intent, we discover which features matter most in practice.
 
-**Current state:** Phase 1 complete — type model, edge selection, retry policy, graph validation all compile and run. See `examples/attractor/STRATEGY.md` for the full gap analysis and phased plan.
+The native CLI validates and runs DOT files, resumes from durable checkpoints, and converts failing test logs into Markdown reports. The CI test job invokes that workflow when Go or Attractor tests fail. [Conformance plan](../prds/active/prd-attractor-conformance.md)
 
 **Features driven by Attractor (all complete):**
 1. [x] String standard library (split, lowercase, trim, starts_with) — unlocks condition parsing
