@@ -11,6 +11,9 @@ FIXTURE = HERE / "testdata" / "recipes"
 PIPELINE = HERE / "repository.dot"
 EDITOR_TEST = "HTTP status = 403, want 204"
 CORRECT = 'return role == "owner" or role == "editor";'
+ARCHITECTURE = "A recipe belongs to one cookbook."
+# Exercise the aggregate prompt limit with separate, individually bounded artifacts.
+SOURCE_PADDING = "// Baseline text for the combined prompt test.\n" * 960
 
 
 def candidate_files():
@@ -18,15 +21,20 @@ def candidate_files():
     handler = (FIXTURE / "recipe.go").read_text().replace(
         'operation := "read"', 'w.Header().Set("X-Recipe-Version", "1")\n\t\toperation := "read"'
     )
-    return {"recipe.go": handler, "policy.intent": policy.replace('return role == "owner";', CORRECT)}
+    return {"recipe.go": handler + SOURCE_PADDING, "policy.intent": policy.replace('return role == "owner";', CORRECT)}
 
 
 def provider_answer(scenario, prompt):
     proposal = {"files": candidate_files()}
+    assert "--- Artifact: prepare/intent-guide.md ---" in prompt
+    assert "# Intent Language -- Agent Instructions" in prompt
+    assert "Read-only context at revision" in prompt
+    assert "--- recipe_test.go ---" in prompt and "--- architecture.md ---" in prompt
+    assert ARCHITECTURE in prompt and "working tree sentinel" not in prompt
     if prompt.startswith("Plan the smallest"):
         assert "Recipe version header" in prompt
         assert "--- policy.intent ---" in prompt and "--- recipe.go ---" in prompt
-        assert "working tree sentinel" not in prompt
+        assert len(prompt) > 131072
         return "Update the edit policy and add the required recipe header."
     if prompt.startswith("Implement the plan"):
         assert "Update the edit policy" in prompt
@@ -38,7 +46,7 @@ def provider_answer(scenario, prompt):
             del proposal["files"]["policy.intent"]
         return json.dumps(proposal)
     if prompt.startswith("Revise the proposal"):
-        assert EDITOR_TEST in prompt or "undeclared path: recipe_test.go" in prompt
+        assert EDITOR_TEST in prompt or "read-only context path: recipe_test.go" in prompt
         if scenario == "/repository-failed":
             del proposal["files"]["policy.intent"]
         if scenario == "/repository-scope":
@@ -61,6 +69,10 @@ def test_repository_factory(cli, work, base_env, url):
         'if reply.Header().Get("X-Recipe-Version") != "1" { t.Error("Recipe version header is missing") }\n\t\t\tif reply.Code != tc.status {',
     )
     test.write_text(original)
+    handler = target / "recipe.go"
+    handler.write_text(handler.read_text() + SOURCE_PADDING)
+    (target / "architecture.md").write_text((ARCHITECTURE + "\n") * 1470)
+    (target / "linked-context.md").symlink_to("architecture.md")
     subprocess.run(["git", "init", "-q", str(target)], check=True)
     subprocess.run(["git", "add", "."], cwd=target, check=True)
     subprocess.run(
@@ -68,17 +80,21 @@ def test_repository_factory(cli, work, base_env, url):
         cwd=target, check=True,
     )
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True)
-    (target / "recipe.go").write_text("// working tree sentinel\n" + (target / "recipe.go").read_text())
+    handler.write_text("// working tree sentinel\n" + handler.read_text())
+    pending_test = original + "\n// working tree sentinel\n"
+    test.write_text(pending_test)
     dirty = subprocess.check_output(["git", "diff"], cwd=target)
     requirement = work / "repository-requirement.md"
     requirement.write_text("Allow editors to save and add the Recipe version header.\n")
     spec = work / "repository.json"
-    spec.write_text(json.dumps({
+    config = {
         "repository": str(target),
         "requirement_file": str(requirement),
         "allowed_paths": ["policy.intent", "recipe.go"],
+        "context_paths": ["architecture.md", "recipe_test.go"],
         "checks": [["{intentc}", "build", "policy.intent"], ["go", "test", "-count=1", "-v", "./..."]],
-    }))
+    }
+    spec.write_text(json.dumps(config))
 
     for name, answer, exit_code in (("revise", "a", 0), ("reject", "r", 1), ("failed", "", 1), ("scope", "", 1)):
         saved_run = work / f"repository-{name}"
@@ -102,20 +118,36 @@ def test_repository_factory(cli, work, base_env, url):
         if name == "reject":
             assert "patch rejected by human reviewer" in result.stdout
         if name == "scope":
-            assert "undeclared path: recipe_test.go" in (saved_run / "verify" / "check.log").read_text()
+            assert "read-only context path: recipe_test.go" in (saved_run / "verify" / "check.log").read_text()
             assert "invalid edit path" in (saved_run / "recheck" / "check.log").read_text()
     assert subprocess.check_output(["git", "diff"], cwd=target) == dirty
     assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True) == head
-    assert test.read_text() == original
+    assert test.read_text() == pending_test
     local_proposal = work / "repository-proposal.json"
     local_proposal.write_text(json.dumps({"files": candidate_files()}))
-    spec.write_text(json.dumps({**json.loads(spec.read_text()), "proposal_file": str(local_proposal)}))
+    config.update(proposal_file=str(local_proposal), include_intent_guide=False)
     local_run = work / "repository-local"
-    subprocess.run(
-        [cli, "run", HERE / "repository-local.dot", local_run],
-        cwd=ROOT, env=dict(base_env, ATTRACTOR_FACTORY_SPEC=str(spec)),
-        input="a\n", text=True, capture_output=True, check=True, timeout=150,
-    )
+    def run_local(run_dir, settings):
+        spec.write_text(json.dumps(settings))
+        return subprocess.run(
+            [cli, "run", HERE / "repository-local.dot", run_dir],
+            cwd=ROOT, env=dict(base_env, ATTRACTOR_FACTORY_SPEC=str(spec)),
+            input="a\n", text=True, capture_output=True, timeout=150,
+        )
+
+    result = run_local(local_run, config)
+    assert result.returncode == 0, result
+    assert (local_run / "prepare" / "intent-guide.md").read_text() == ""
     assert (local_run / "release" / "candidate.patch").read_text().count("diff --git") == 2
+    for i, (override, message) in enumerate((
+        ({"context_paths": ["policy.intent"]}, "context_paths must be disjoint"),
+        ({"context_paths": ["recipe_test.go", "recipe_test.go"]}, "context_paths contains duplicates"),
+        ({"context_paths": ["missing.md"]}, "context path is missing"),
+        ({"context_paths": ["../outside.md"]}, "invalid edit path"),
+        ({"context_paths": ["linked-context.md"]}, "symlink in edit path"),
+        ({"include_intent_guide": "yes"}, "include_intent_guide must be a boolean"),
+    )):
+        result = run_local(work / f"invalid-context-{i}", {**config, **override})
+        assert result.returncode == 1 and message in result.stdout + result.stderr, result
     assert subprocess.check_output(["git", "diff"], cwd=target) == dirty
-    print("Repository factory verified a two-file patch in an isolated checkout and withheld failed, rejected, and out-of-scope proposals.")
+    print("Repository factory supplied the Intent guide and committed context, verified an isolated patch, and rejected changes to protected files.")

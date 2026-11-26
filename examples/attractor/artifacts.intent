@@ -45,8 +45,8 @@ public function render_artifact_inputs(node: NodeAttr, run_dir: String, complete
             Err(_) => "",
         };
         rendered = rendered + "\n\n--- Artifact: " + name + " ---\n" + content;
-        if len(rendered) > 131072 {
-            return Err("combined artifact inputs exceed 131072 characters");
+        if len(rendered) > 262144 {
+            return Err("combined artifact inputs exceed 262144 characters");
         }
     }
     return Ok(rendered);

@@ -11,6 +11,7 @@ import tempfile
 from factory import INTENTC, read, run_stages, save, verification
 
 GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false")
+TEXT_LIMIT = 60 * 1024
 
 
 def run(command, cwd=None, timeout=120, evidence=None):
@@ -61,13 +62,19 @@ def working_file(root, name):
     return target
 
 
-def declared_paths(spec):
-    paths = spec["allowed_paths"]
-    if not isinstance(paths, list) or not paths:
-        raise ValueError("spec needs a nonempty allowed_paths list")
+def path_set(paths, label):
+    if not isinstance(paths, list):
+        raise ValueError(f"{label} must be a list")
     files = {relative_file(path).as_posix() for path in paths}
-    if len(files) != len(paths):
-        raise ValueError("allowed_paths contains duplicates")
+    if len({name.casefold() for name in files}) != len(paths):
+        raise ValueError(f"{label} contains duplicates")
+    return files
+
+
+def declared_paths(spec):
+    files = path_set(spec["allowed_paths"], "allowed_paths")
+    if not files:
+        raise ValueError("spec needs a nonempty allowed_paths list")
     return files
 
 
@@ -90,6 +97,36 @@ def checkout(source, revision, destination):
     run([*GIT, "remote", "remove", "origin"], cwd=destination)
 
 
+def read_bounded_text(path, description):
+    with path.open("rb") as source:
+        contents = source.read(TEXT_LIMIT + 1)
+    if len(contents) > TEXT_LIMIT:
+        raise ValueError(f"{description} exceeds the 60 KiB artifact limit")
+    try:
+        return contents.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{description} must be valid UTF-8") from error
+
+
+def snapshot_excerpt(snapshot, paths, heading, description, *, allow_new=False):
+    sections = [heading]
+    size = len(heading.encode("utf-8"))
+    for name in sorted(paths):
+        path = working_file(snapshot, name)
+        if path.is_file():
+            contents = read_bounded_text(path, name)
+        elif allow_new:
+            contents = "(new file)"
+        else:
+            raise ValueError(f"context path is missing from the committed snapshot: {name}")
+        section = f"\n--- {name} ---\n{contents}\n"
+        size += len(section.encode("utf-8"))
+        if size > TEXT_LIMIT:
+            raise ValueError(f"{description} exceeds the 60 KiB artifact limit")
+        sections.append(section)
+    return "".join(sections)
+
+
 def prepare(stage):
     snapshot = stage / "repository"
     if (stage / "spec.json").is_file():
@@ -99,6 +136,13 @@ def prepare(stage):
     repository = (spec_file.parent / spec["repository"]).resolve(strict=True)
     requirement = (spec_file.parent / spec["requirement_file"]).resolve(strict=True)
     allowed = declared_paths(spec)
+    context = path_set(spec.get("context_paths", []), "context_paths")
+    editable_names = {name.casefold() for name in allowed}
+    if any(name.casefold() in editable_names for name in context):
+        raise ValueError("context_paths must be disjoint from allowed_paths")
+    include_guide = spec.get("include_intent_guide", any(name.endswith(".intent") for name in allowed))
+    if not isinstance(include_guide, bool):
+        raise ValueError("include_intent_guide must be a boolean")
     fixed_checks(spec)
     revision = run([*GIT, "rev-parse", "--verify", "HEAD^{commit}"], cwd=repository).strip()
 
@@ -110,26 +154,27 @@ def prepare(stage):
             checkout(repository, revision, checkout_path)
             os.replace(checkout_path, snapshot)
 
-    baseline = [f"Base revision {revision}\n"]
-    for name in sorted(allowed):
-        source = working_file(snapshot, name)
-        contents = read(source) if source.exists() else "(new file)"
-        baseline.append(f"\n--- {name} ---\n{contents}\n")
-    source_text = "".join(baseline)
-    if len(source_text.encode()) > 60 * 1024:
-        raise ValueError("baseline exceeds the 60 KiB source excerpt limit")
-    save(stage / "baseline.txt", source_text)
+    save(stage / "baseline.txt", snapshot_excerpt(
+        snapshot, allowed, f"Base revision {revision}\n", "editable source", allow_new=True,
+    ))
+    save(stage / "context.txt", snapshot_excerpt(
+        snapshot, context, f"Read-only context at revision {revision}\n", "read-only context",
+    ))
+    guide = read_bounded_text(INTENTC.with_name("INTENT.md"), "Intent language guide") if include_guide else ""
+    save(stage / "intent-guide.md", guide)
     save(stage / "requirement.md", read(requirement))
     if "proposal_file" in spec:
         save(stage / "proposal.json", read((spec_file.parent / spec["proposal_file"]).resolve(strict=True)))
     save(stage / "spec.json", json.dumps({
         "revision": revision,
         "allowed_paths": sorted(allowed),
+        "context_paths": sorted(context),
+        "include_intent_guide": include_guide,
         "checks": spec["checks"],
     }) + "\n")
 
 
-def proposal(text, allowed):
+def proposal(text, allowed, context):
     text = text.strip()
     if text.startswith("```json\n") and text.endswith("\n```"):
         text = text[8:-4]
@@ -141,6 +186,8 @@ def proposal(text, allowed):
         raise ValueError("proposal contains no edits")
     for name, content in edits.items():
         relative_file(name)
+        if name in context:
+            raise ValueError(f"proposal tries to edit a read-only context path: {name}")
         if name not in allowed:
             raise ValueError(f"proposal tries to edit an undeclared path: {name}")
         if not isinstance(content, str):
@@ -153,7 +200,7 @@ def verify(stage, producer):
     with verification(stage, producer, {"generate", "revise", "local"}) as (candidate, evidence):
         spec = json.loads(read(prepared / "spec.json"))
         response = prepared / "proposal.json" if producer == "local" else stage.parent / producer / "response.md"
-        edits = proposal(read(response), declared_paths(spec))
+        edits = proposal(read(response), declared_paths(spec), set(spec.get("context_paths", [])))
         with tempfile.TemporaryDirectory(prefix="proposal-", dir=stage) as temporary:
             work = Path(temporary) / "checkout"
             checkout(prepared / "repository", spec["revision"], work)
@@ -167,7 +214,7 @@ def verify(stage, producer):
             patch = run([*GIT, "diff", "--cached", "--full-index", "--binary"], cwd=work)
             if not patch:
                 raise ValueError("proposal did not change the baseline")
-            if len(patch.encode()) > 60 * 1024:
+            if len(patch.encode()) > TEXT_LIMIT:
                 raise ValueError("patch exceeds the 60 KiB review artifact limit")
             for check in fixed_checks(spec):
                 command = [str(INTENTC) if arg == "{intentc}" else arg for arg in check]

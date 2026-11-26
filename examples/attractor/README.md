@@ -53,8 +53,9 @@ HTTP handler.
 
 For model stages and human gates, use `input_artifacts="plan/response.md,check/check.log"`
 to declare inputs from completed stages in the same saved run. The runner
-accepts regular UTF-8 files up to 64 KiB each and saves the exact hydrated
-model prompt. Relative references use the original DOT stage ID.
+accepts regular UTF-8 files up to 64 KiB each, with a combined limit of
+262,144 characters per stage. It saves the exact hydrated model prompt.
+Relative references use the original DOT stage ID.
 
 ## Multi-file repository workflow
 
@@ -66,16 +67,26 @@ Set `ATTRACTOR_FACTORY_SPEC` to a JSON file like this.
   "repository": "../recipe-book",
   "requirement_file": "requirement.md",
   "allowed_paths": ["policy.intent", "recipe.go"],
+  "context_paths": ["recipe_test.go", "README.md"],
+  "include_intent_guide": true,
   "checks": [["{intentc}", "build", "policy.intent"], ["go", "test", "./..."]]
 }
 ```
 
-Paths in the spec resolve relative to the spec file. Set the editable paths
-and checks before the run and keep acceptance tests outside the editable
-paths. Each check is an argument list, and `{intentc}` uses the compiler from
-this checkout. The factory snapshots the target repository's committed
-`HEAD` and evaluates each proposal in a fresh checkout of that snapshot.
-The result is a Git patch for that revision.
+`repository` and `requirement_file` resolve relative to the spec file.
+`allowed_paths` and optional `context_paths` are relative to the target
+repository. The factory snapshots its committed `HEAD`, reads selected
+context such as acceptance tests and architecture notes from that snapshot,
+and sends it as a read-only artifact. Context paths must be disjoint from
+editable paths. Each check is an argument list, and `{intentc}` uses the
+compiler from this checkout.
+
+When an editable path ends in `.intent`, the factory includes this Intent
+checkout's [language guide](../../INTENT.md) before planning. Set
+`include_intent_guide` to `true` to include it for another scope, or to
+`false` to omit it. The prepared files are saved in `prepare/context.txt`
+and `prepare/intent-guide.md`. Planning, implementation, revision, and
+review receive the same snapshots.
 
 ```sh
 export ATTRACTOR_FACTORY_SPEC=/path/to/factory-spec.json
@@ -85,8 +96,9 @@ export ATTRACTOR_FACTORY_SPEC=/path/to/factory-spec.json
 Inspect `package/candidate.patch` and `package/check.log` in the run
 directory at review. Approval releases the patch and its decision record.
 The verifier retains complete command output in `verify/check-full.log` or
-`recheck/check-full.log`. The source excerpt and patch each have a 60 KiB
-limit to fit Attractor's artifact inputs.
+`recheck/check-full.log`. The editable excerpt, context excerpt, guide,
+and patch each have a 60 KiB limit. Keep the selected context focused so
+the complete prompt fits your provider and model.
 
 To verify a proposal you've prepared locally, add `"proposal_file": "proposal.json"`
 to the spec and run [repository-local.dot](factory/repository-local.dot).

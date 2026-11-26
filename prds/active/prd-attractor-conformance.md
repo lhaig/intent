@@ -32,6 +32,7 @@ needed.
 Attractor runs in the development toolchain. The software factory is ready when it can take a requirement through to a verified patch and a recorded review decision against an existing application fixture.
 
 - Resolve declared inputs from completed stages inside a saved run. Record the exact prompt passed to the model and show the relevant evidence at the approval gate.
+- Snapshot explicitly selected read-only repository context alongside the editable files. Include the Intent language guide before planning when the scope contains Intent source. Verify that the provider receives the context and that the factory rejects proposals targeting protected files.
 - Use recipe editing permissions as the worked example. The factory generates an Intent policy change, compiles it, and runs independent API tests against a persistent recipe record. A first failing attempt must hand its diagnostics to a revision stage.
 - Package the verified change as a patch. Human approval releases the patch into the run directory. Rejection keeps the verification and review evidence for inspection.
 - Exercise approval, rejection, failed revision, and interruption at the review gate with a localhost provider. Reuse the existing native runner and tool handlers. Keep the standalone recipe app on the application backlog.

@@ -118,3 +118,8 @@ HTTP handler in a fresh checkout. It carries the editor's failed HTTP check
 into revision and verifies that the original checkout's pending edits stay
 intact. The same verifier accepts a local proposal when working without model
 credentials. [Multi-file workflow](../examples/attractor/README.md#multi-file-repository-workflow)
+
+Declare the tests and design notes a fresh agent needs in `context_paths`
+and place implementation files in `allowed_paths`. Attractor snapshots
+the context along with the target's committed sources. It loads the Intent
+language guide before planning when the patch scope includes Intent files.

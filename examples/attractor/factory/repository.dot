@@ -1,13 +1,13 @@
 digraph RepositoryFactory {
     graph [goal="Deliver a verified change for the repository requirement"];
     prepare [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py prepare", timeout=120s];
-    plan [prompt="Plan the smallest scoped repository change. Use the requirement and baseline files.", input_artifacts="prepare/requirement.md,prepare/baseline.txt"];
-    generate [prompt="Implement the plan. Return one JSON object with a files mapping of declared relative paths to their full text contents.", input_artifacts="prepare/requirement.md,prepare/baseline.txt,plan/response.md"];
+    plan [prompt="Plan the smallest scoped repository change. Use the Intent guide and read-only context when supplied. Plan edits only to files listed in the editable baseline.", input_artifacts="prepare/intent-guide.md,prepare/requirement.md,prepare/context.txt,prepare/baseline.txt"];
+    generate [prompt="Implement the plan using the guide and context. Return one JSON object with a files mapping of editable relative paths to their full text contents.", input_artifacts="prepare/intent-guide.md,prepare/requirement.md,prepare/context.txt,prepare/baseline.txt,plan/response.md"];
     verify [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py verify generate", timeout=600s];
-    revise [prompt="Revise the proposal using the checks. Return one JSON object with a files mapping of declared relative paths to their full text contents.", input_artifacts="prepare/requirement.md,prepare/baseline.txt,generate/response.md,verify/check.log"];
+    revise [prompt="Revise the proposal using the checks. Return one JSON object with a files mapping of editable relative paths to their full text contents.", input_artifacts="prepare/intent-guide.md,prepare/requirement.md,prepare/context.txt,prepare/baseline.txt,generate/response.md,verify/check.log"];
     recheck [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py verify revise", timeout=600s];
     package [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py package"];
-    review [prompt="Review the patch against the requirement and checks. Explain any risk for the reviewer.", input_artifacts="prepare/requirement.md,package/candidate.patch,package/check.log"];
+    review [prompt="Review the patch against the requirement, read-only context, and checks. Explain any risk for the reviewer.", input_artifacts="prepare/intent-guide.md,prepare/requirement.md,prepare/context.txt,package/candidate.patch,package/check.log"];
     approval [shape=hexagon, label="Release this verified patch?", input_artifacts="package/candidate.patch,package/check.log,review/response.md"];
     declined [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py decline"];
     release [shape=parallelogram, tool_command="python3 -B examples/attractor/factory/repository.py release"];
