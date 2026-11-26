@@ -97,15 +97,16 @@ func (t *Test) RunsOnTarget(target string) bool {
 
 // Function represents a function declaration in the IR.
 type Function struct {
-	Name       string
-	IsEntry    bool
-	IsPublic   bool
-	IsAsync    bool
-	Params     []*Param
-	ReturnType *checker.Type
-	Requires   []*Contract
-	Ensures    []*Contract
-	Body       []Stmt
+	Name             string
+	IsSpecialization bool
+	IsEntry          bool
+	IsPublic         bool
+	IsAsync          bool
+	Params           []*Param
+	ReturnType       *checker.Type
+	Requires         []*Contract
+	Ensures          []*Contract
+	Body             []Stmt
 }
 
 // Param represents a function or method parameter.
@@ -116,12 +117,13 @@ type Param struct {
 
 // Entity represents an entity (class-like) declaration.
 type Entity struct {
-	Name        string
-	IsPublic    bool
-	Fields      []*Field
-	Invariants  []*Contract
-	Constructor *Constructor
-	Methods     []*Method
+	Name             string
+	IsSpecialization bool
+	IsPublic         bool
+	Fields           []*Field
+	Invariants       []*Contract
+	Constructor      *Constructor
+	Methods          []*Method
 }
 
 // Field represents an entity field.

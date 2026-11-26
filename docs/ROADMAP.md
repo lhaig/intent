@@ -20,10 +20,6 @@ Milestones 1-9 are complete — the toolchain self-hosts and bootstraps as a pro
 
 | Goal | Status | Reference |
 | --- | --- | --- |
-| **JS/WASM self-hosting** — extend the self-hosted compiler beyond the Rust target so the whole toolchain bootstraps on every backend | The biggest open goal; the self-hosted compiler emits Rust only today | Milestone 9 |
-| **Deterministic monomorphization emit order** — fix the Go-map-order hazard for 2+ distinct generics in a module | Latent, no corpus hit | [ADR 0061](decisions/0061-cross-package-codegen.md) |
-| **Self-hosted checker parity tail** — close the sound-false-negative diagnostics | Deferred | `prds/backlog/prd-phase-58-checker-parity-tail.md` |
-| **Versioned package registry** — remote fetch; today dependencies are git/path only | Deferred | [ADR 0027](decisions/0027-package-management-design.md) |
 | **Package marketplace / publish** | Backlog | `prds/backlog/phase-23-marketplace-publish.md` |
 | **Verification-aware contract stripping** (`--strip-contracts=verified`) | Next ADR | [ADR 0033](decisions/0033-release-flag-strip-policy.md) |
 | **LSP gaps** — method/field references, cross-module name disambiguation | Deferred | Phases 24-25 below |
@@ -39,6 +35,32 @@ agent-interface, contract-integrity, counterexample-driven-repair, verification-
 ---
 
 ## Completed
+
+### JavaScript and WebAssembly self-hosting
+
+The Intent compiler emits JavaScript and bare WebAssembly. The JavaScript and
+WASI preview 1 bootstraps run the compiler on each target and reproduce all four
+toolchain artifacts byte-for-byte. Both stage3 compilers also emit a bare
+WebAssembly module whose exports execute in Node.js.
+[ADR 0063](decisions/0063-javascript-wasi-bootstrap.md)
+
+### Versioned package registry
+
+Registry dependencies install source archives by name and version. The lockfile
+pins the release and its checksums, and builds use verified cached or vendored
+source. [ADR 0062](decisions/0062-versioned-http-package-registry.md)
+
+### Phase 58 checker diagnostics
+
+The self-hosted checker now covers the documented FFI type, built-in method
+return, qualified constructor, target annotation, and function comparison cases.
+[Phase 58](../prds/backlog/prd-phase-58-checker-parity-tail.md)
+
+### Deterministic generic code generation
+
+The Go and Intent lowerers emit generic entity and function specializations in
+mangled-name order within each module. The single-file and multi-file differential
+fixtures use multiple generics to exercise the ordering. [ADR 0061](decisions/0061-cross-package-codegen.md)
 
 ### Milestone 1: Usable Language
 - [x] While loops with break/continue
@@ -217,11 +239,11 @@ because each feature needs to work across all backends and with the verifier.
 - [x] JS backend: native async/Promise
 - [x] WASM target rejects async with clear error (no runtime to host it)
 
-### Package Management -- DONE (local path deps; registry deferred)
+### Package Management -- DONE
 - [x] `intent.toml` manifest, semver constraints (Phase 13)
 - [x] Local path dependencies, `intentc pkg` CLI
 - [x] Cross-package type references (entities, enums, traits) on Rust and JS
-- [ ] Real package registry (versioned remote fetch) — deferred; ADR 0027
+- [x] Versioned HTTP package registry with lockfile, cache, and vendoring ([ADR 0062](decisions/0062-versioned-http-package-registry.md))
 
 ### String Interpolation -- DONE
 - [x] `"Balance: {self.balance}"` syntax across lexer, parser, checker, IR, backends
@@ -293,7 +315,7 @@ Implemented in commits 0a4ca14..4999b06.
 `intentc check --self-hosted` used to check a *single* file, so it flooded false positives on the compiler's own multi-file source (imported types → `unknown type`, module-name call qualifiers like `shared_lexer.foo()` → `undeclared variable`). This — valid code rejected — was the real self-hosting blocker for the checker, invisible to the single-file `diff-checker` gate. Fixed per [ADR 0058](decisions/0058-self-hosted-checker-cross-module-resolution.md): a Go harness (`stage2CheckPaths`) reuses the module registry to discover the import closure and passes the entry + all module paths to the stage2 binary; `check_main.merge_programs` flattens them into one `Program` (cross-module dedup, entry verbatim); `check_program_seeded` seeds imported module names so qualifiers resolve. `check_program` stays a thin single-file wrapper, so single-file + test output is byte-identical. New `make selfcheck-checker` gate — the stage2 checker matches stage1 on all core self-hosting modules. Deferred non-goal: multi-file *error*-position/path parity and stage1's per-module import scoping (the flat merge gives broader visibility) — fine for the valid-source self-hosting target ("No errors found"). See `prds/progress.md`.
 
 ### Phases 48 & 53: Self-Hosted Checker — Expression Inference & Type-Rule Checks -- SHIPPED (2026-07-02..10)
-Phase 48 ([ADR 0056](decisions/0056-self-hosted-expression-inference.md)) added a **sound-but-incomplete** `infer_expr_type` — it returns a `Type` only when certain, else an `Unknown` sentinel, and each type-rule check fires only on a confident result, so every check stays corpus-safe as inference grows. On that engine it shipped the type-rule checks the corpus exercises: condition-boolean, `let`-mismatch, function/variant argument typing, assignment mismatch, `self`/field access, method-call arity + arg-types, binary-operator typing, contract well-typedness, the full match-expression checks, builtin argument typing, and the async-context checks for `await`/`await_*`/`timeout` ([ADR 0057](decisions/0057-self-hosted-checker-async-context.md) — the async flag threaded on the `Scope` rather than a ~40-site parameter). The originally-planned Phases 49-52 (type-carrying scope, operator/assignment typing, arg-typing/method-arity, return/match/contract typing) were **superseded** by these slices. The closing tail (2026-07-10) added: spawn/try operand name-recursion; the **async-test-no-await warning** (introducing warning-severity support to the checker + `intentc check`'s dual warning output); **full assert_eq comparable-set parity** (eq-method signature sub-checks + Map/Future rejection + generic recursion, via new `type_to_string`/`type_equal`); **unary operator typing**; **method-call return-type inference** (user-entity methods, with bare type-param substitution through the receiver's type args); **contract-clause name/type recursion** (`requires`/`ensures`/`invariant` clauses recursed for undeclared-var/argument/operator errors, with `result`/`old()` handled as contract keywords); plus the Phase 53 siblings **entity has-no-constructor** and **extern param/return unknown-type**. Gate: `make diff-checker` **110/110** byte-equal (valid corpus with zero false positives + invalid fixtures), ~311 in-language checker tests, all self-check / formatter / linter / emit-sweep gates + `make validate` green. **Phase 58** then added impl-block-method contracts and the immutable-target checks (assign / index-assign / push / set / remove, via per-binding mutability in the `Scope`). A residual set of **sound false negatives** — built-in-method return typing, extern FFI-bridgeability messages, the module-qualified has-no-constructor variant, and the `@target_specific("wasm")` warning — is catalogued in `prds/backlog/prd-phase-58-checker-parity-tail.md`; none emit a wrong diagnostic or fire on valid code. PRD: `prds/done/prd-phase-48-expression-inference.md`.
+Phase 48 ([ADR 0056](decisions/0056-self-hosted-expression-inference.md)) added a **sound-but-incomplete** `infer_expr_type` — it returns a `Type` only when certain, else an `Unknown` sentinel, and each type-rule check fires only on a confident result, so every check stays corpus-safe as inference grows. On that engine it shipped the type-rule checks the corpus exercises: condition-boolean, `let`-mismatch, function/variant argument typing, assignment mismatch, `self`/field access, method-call arity + arg-types, binary-operator typing, contract well-typedness, the full match-expression checks, builtin argument typing, and the async-context checks for `await`/`await_*`/`timeout` ([ADR 0057](decisions/0057-self-hosted-checker-async-context.md) — the async flag threaded on the `Scope` rather than a ~40-site parameter). The originally-planned Phases 49-52 (type-carrying scope, operator/assignment typing, arg-typing/method-arity, return/match/contract typing) were **superseded** by these slices. The closing tail (2026-07-10) added: spawn/try operand name-recursion; the **async-test-no-await warning** (introducing warning-severity support to the checker + `intentc check`'s dual warning output); **full assert_eq comparable-set parity** (eq-method signature sub-checks + Map/Future rejection + generic recursion, via new `type_to_string`/`type_equal`); **unary operator typing**; **method-call return-type inference** (user-entity methods, with bare type-param substitution through the receiver's type args); **contract-clause name/type recursion** (`requires`/`ensures`/`invariant` clauses recursed for undeclared-var/argument/operator errors, with `result`/`old()` handled as contract keywords); plus the Phase 53 siblings **entity has-no-constructor** and **extern param/return unknown-type**. Gate: `make diff-checker` **110/110** byte-equal (valid corpus with zero false positives + invalid fixtures), ~311 in-language checker tests, all self-check / formatter / linter / emit-sweep gates + `make validate` green. **Phase 58** then added impl-block-method contracts and the immutable-target checks (assign / index-assign / push / set / remove, via per-binding mutability in the `Scope`). The remaining Phase 58 diagnostics were closed in the [parity follow-up](../prds/backlog/prd-phase-58-checker-parity-tail.md). PRD: `prds/done/prd-phase-48-expression-inference.md`.
 
 ### Phase 47: Self-Hosted Checker — Builtin-Call Arity -- SHIPPED (2026-07-02)
 Closed the builtin-call arity gap deferred from Phase 45. The self-hosted checker now arity-checks all 23 stage1 builtins (`print`, `assert`/`assert_eq`/`assert_close`/`assert_panics`, `len`, `read_file`/`write_file`/`create_dir`/`file_exists`, `env_get`, `args`, the HTTP/JSON/event builtins, `timestamp_ms`, `sleep`, `char_from_codepoint`, the `await_*`/`timeout` async builtins) against a name→count table, emitting stage1's exact message in its three shapes — `NAME() expects N argument(s)` (the assert family), `NAME() requires exactly N argument(s)`, and `NAME() takes no arguments` (`argument` singular at N=1). Strategic frame: [ADR 0055](decisions/0055-self-hosted-builtin-arity.md). Arity (argument count) is separable from argument *typing*, which needs the expression-inference engine (Phase 48) — so this is a bounded, no-inference, fully byte-equal parity step; the deferred per-argument type + `await_*` async-context checks are false negatives that never fire on the valid corpus. Checked first in `check_expr_names` (matching stage1 `checkCallExpr`'s builtin-before-variant/function precedence), anchored at the callee, early-returning on mismatch (a wrong-arity builtin's args are not also flagged undeclared). Gate results: `make diff-checker` **44/44** (22 valid examples clean + 22 invalid fixtures, incl. one per message shape, byte-equal), **188** in-language checker tests, all formatter/linter/self-check gates + full Go suite green. `Ok`/`Err`/`Some`/`None` remain on the variant-constructor path (unchanged). Method-call arity (needs the receiver type) and builtin argument typing move to Phase 48. PRD: `prds/done/prd-phase-47-builtin-arity.md`.
@@ -511,9 +533,8 @@ The user-facing module-qualified generic/variant construction syntax (`pkg.Pair<
 `pkg.Variant()`, `pkg.Enum.Variant()`) landed alongside (stage1 + stage2). Gates: `make
 diff-emit` 38/38 (new `generic_fn` / `multimod_unqualified` fixtures), `diff-emit-sweep` 81/0,
 `diff-checker` 110/110, `bootstrap-stage3` 4/4, `make validate` OK. [ADR 0061](decisions/0061-cross-package-codegen.md)
-also records a latent stage1 emit-order hazard (monomorphizations emit in Go-map order —
-non-deterministic for 2+ distinct generics in a module; no corpus program hits it). Shipped in
-**v0.4.0**; release notes: `docs/releases/v0.4.0.md`.
+also records the later fix for deterministic specialization order. Phase 59 shipped in
+[**v0.4.0**](releases/v0.4.0.md).
 
 ## Milestone 8: Developer Experience
 

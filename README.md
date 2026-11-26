@@ -4,13 +4,14 @@ Intent is a programming language designed for AI code assistants to write, that 
 
 The language prioritizes **explicit contracts**, **declared intent**, and **verifiable correctness** over brevity. Every function carries preconditions and postconditions, every entity carries invariants, and intent blocks link natural-language goals to formal verification points. Programs can be tested in Intent itself (`test "..." { ... }` blocks) and edited in VS Code with full LSP support — diagnostics, hover, go-to-definition, completion, formatting, signature help, semantic-token highlighting, and Z3 verification status.
 
-**The toolchain self-hosts.** The formatter, linter, checker, and compiler are each written in Intent and produce output byte-identical to the original Go implementation — verified end-to-end by a `stage1 → stage2 → stage3` bootstrap fixpoint (`make bootstrap-stage3`), where the Intent compiler compiles itself and its whole toolchain. See [Milestone 9 in the roadmap](docs/ROADMAP.md).
+**The toolchain self-hosts.** The formatter, linter, checker, and compiler are each written in Intent. The `stage1 → stage2 → stage3` gates check that the Intent compiler reproduces all four tools byte-for-byte on each bootstrap target. See [Milestone 9 in the roadmap](docs/ROADMAP.md).
 
 ## Prerequisites
 
 - **Go** 1.26+
 - **Rust** (with `cargo`) for native binary compilation
-- **Node.js** (optional) for JavaScript target builds and in-language tests on the JS target
+- **Node.js** (optional) for running JavaScript output, the JavaScript test runner, and the JavaScript and WASI bootstrap gates
+- **Rust's `wasm32-wasip1` target** (optional) for WebAssembly commands (`rustup target add wasm32-wasip1`)
 - **Z3** (optional) for SMT-based contract verification
 
 ## Quick Start
@@ -131,7 +132,7 @@ intent "Safe withdrawal preserves non-negative balance" {
 ## CLI Commands
 
 ```
-intentc build [--target rust|js|wasm] [--emit]
+intentc build [--target rust|js|wasm] [--emit] [--self-hosted] [--wasi]
               [--strip-contracts] <file>                          Compile to binary or source
                                                                   (--strip-contracts drops contracts;
                                                                    see ADR 0033)
@@ -142,9 +143,17 @@ intentc lint <file.intent>                                       Run lint checks
 intentc test-gen [--emit] <file>                                 Generate property-based test blocks
 intentc test [--target t] [--all-targets] [--filter s]
              [--list] [--quiet] <file>                            Run in-language tests
-intentc pkg init|add|remove|install|upgrade|vendor|list           Package management (git-based, MVS — ADR 0039)
+intentc pkg init|add|remove|install|upgrade|vendor|list           Manage path, git, and registry dependencies
 intentc lsp                                                       Start the LSP server (stdio)
 ```
+
+Use `intentc build --target js --self-hosted <file>` to emit JavaScript with the Intent compiler. Use `intentc build --target wasm --self-hosted <file>` for a bare WebAssembly module with exported functions and memory. That ABI supports scalar functions, control flow, and static UTF-8 strings.
+
+Add `--wasi` to build a command for a WASI preview 1 runtime. This mode supports synchronous, standard-library-backed programs with an `entry` function. The Intent compiler generates the code and `rustc` links the WebAssembly command.
+
+Add a registry dependency with `intentc pkg add <name> --registry <url> <version>`
+and run `intentc pkg install` to pin it in `intent.lock`. The compiler reads the
+verified sources from the cache or `vendor/`. [Registry format](docs/decisions/0062-versioned-http-package-registry.md)
 
 ## In-Language Testing
 

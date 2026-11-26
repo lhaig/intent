@@ -1,0 +1,47 @@
+module wasm_exports version "1.0.0";
+
+public function sum_until(limit: Int) returns Int {
+    let mutable total: Int = 0;
+    for i in 0..limit {
+        if i == 2 {
+            continue;
+        }
+        if i > 4 {
+            break;
+        }
+        total = total + double(i);
+    }
+    return total;
+}
+
+function double(value: Int) returns Int {
+    return value * 2;
+}
+
+public function guarded_division(divisor: Int) returns Bool {
+    return divisor == 0 or 12 / divisor > 2;
+}
+
+public function choose(flag: Bool) returns Int {
+    if flag {
+        return 1;
+    } else {
+        return 2;
+    }
+}
+
+public function exact_integer() returns Int {
+    return 9223372036854775807;
+}
+
+public function exact_float() returns Float {
+    return -1.2345678901234567;
+}
+
+public function char_order() returns Bool {
+    return 'A' < '🌍';
+}
+
+public function static_text() returns String {
+    return "Aé你好🌍";
+}

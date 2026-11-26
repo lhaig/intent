@@ -4,18 +4,15 @@
 #
 # Compares the stage2 (Intent) checker against stage1 `intentc check` across:
 #   - examples/*.intent  (22 files; the ADR 0052 baseline corpus)
-#   - selfhost/checker/check-fixtures/*.intent  (one fixture per implemented check)
+#   - selfhost/checker/check-fixtures/*.intent  (single-file diagnostics)
+#   - selfhost/checker/check-projects/*/main.intent  (module-qualified diagnostics)
 #
 # For each file:
 #   1. Run stage1: ./intentc check <file>   (stdout+stderr combined via 2>&1)
-#   2. Run stage2: ./check_main <file>      (built once into a temp dir)
-#   3. PASS iff output is byte-identical.
+#   2. Run stage2 through intentc check --self-hosted using the prebuilt checker.
+#   3. PASS iff output and exit status match.
 #   4. PARSE-ERR if stage2 exits with a parse-error message (stage2 parser does
 #      not support the file's constructs — no such fixture expected currently).
-#
-# NOTE: stage2 implements a first-slice subset (no type inference). Fixtures are
-# crafted so stage1 emits ONLY the target check's error, never a type/other error
-# that stage2 lacks. See prd-phase-45 §B for fixture design rules.
 #
 # Usage:  ./selfhost/checker/difftest-check.sh            (from anywhere)
 #         make diff-checker
@@ -53,6 +50,7 @@ while IFS= read -r f; do FILES+=("$f"); done < <(find "$ROOT/examples" -maxdepth
 if [ -d "$FIXTURES_DIR" ]; then
   while IFS= read -r f; do FILES+=("$f"); done < <(find "$FIXTURES_DIR" -maxdepth 1 -name '*.intent' | sort)
 fi
+while IFS= read -r f; do FILES+=("$f"); done < <(find "$CHECKER_DIR/check-projects" -mindepth 2 -maxdepth 2 -name main.intent | sort)
 if [ "${#FILES[@]}" -eq 0 ]; then
   echo "no intent files found to test" >&2
   exit 2
@@ -67,8 +65,10 @@ printf '%-50s %s\n' "----" "------"
 for f in "${FILES[@]}"; do
   label=$(basename "$(dirname "$f")")/$(basename "$f")
 
-  s1=$("$INTENTC" check "$f" 2>&1) || true
-  s2=$("$CHECKBIN" "$f" 2>&1) || true
+  s1_status=0
+  s2_status=0
+  s1=$("$INTENTC" check "$f" 2>&1) || s1_status=$?
+  s2=$(INTENT_STAGE2_CHECK="$CHECKBIN" "$INTENTC" check --self-hosted "$f" 2>&1) || s2_status=$?
 
   # Detect stage2 parse error (check_main exits 1 and prints "parse error: ...")
   if [[ "$s2" == parse\ error:* ]]; then
@@ -78,11 +78,14 @@ for f in "${FILES[@]}"; do
     continue
   fi
 
-  if [ "$s1" = "$s2" ]; then
+  if [ "$s1" = "$s2" ] && [ "$s1_status" -eq "$s2_status" ]; then
     printf '%-50s %s\n' "$label" "PASS"
     pass=$((pass + 1))
   else
     printf '%-50s %s\n' "$label" "DIVERGE"
+    if [ "$s1_status" -ne "$s2_status" ]; then
+      printf '  exit status: stage1 %s, stage2 %s\n' "$s1_status" "$s2_status"
+    fi
     diff <(echo "$s1") <(echo "$s2") | head -20
     diverge=$((diverge + 1))
   fi

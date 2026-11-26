@@ -1,4 +1,4 @@
-.PHONY: build test test-v clean install check-examples lint-examples fmt-check-examples emit-examples test-gen-examples test-examples gofmt-check validate diff-formatter selfcheck-formatter diff-linter diff-checker selfcheck-checker diff-emit diff-emit-self bootstrap-stage3 diff-emit-sweep
+.PHONY: build test test-v clean install check-examples lint-examples fmt-check-examples emit-examples test-gen-examples test-examples gofmt-check validate diff-formatter selfcheck-formatter diff-linter diff-checker selfcheck-checker diff-emit diff-emit-self diff-emit-self-js-host bootstrap-stage3 diff-emit-sweep
 
 # Flat examples (single-file). Subdirectory examples (attractor, multi_file, packages, ffi_blake3)
 # are exercised via their own entry points.
@@ -105,11 +105,22 @@ diff-checker: build
 diff-emit: build
 	@./selfhost/compiler/diff-emit.sh
 
+.PHONY: diff-emit-js diff-emit-wasm
+diff-emit-js: build
+	@./selfhost/compiler/diff-emit.sh js
+
+diff-emit-wasm: build
+	@./selfhost/compiler/diff-emit.sh wasm
+
 # Full self-hosting gate (Phase 56): the stage2 compiler emits the whole self-hosted
 # toolchain's own source (compiler, checker, formatter, linter — including itself)
 # byte-equal with stage1. Kept out of `make validate` (slow: emits ~26k lines).
 diff-emit-self: build
 	@./selfhost/compiler/diff-emit-self.sh
+
+# Run the same Rust emit comparison with stage2 executing on Node.js.
+diff-emit-self-js-host: build
+	@./selfhost/compiler/diff-emit-self.sh js
 
 # Emitter-hardening sweep (Phase 57): differential emit over EVERY Intent program in
 # the repo (superset of diff-emit); fails on a regression or an allow-listed file that
@@ -122,6 +133,13 @@ diff-emit-sweep: build
 # Requires cargo; slow (two cargo builds). Own gate, not in `make validate`.
 bootstrap-stage3: build
 	@./selfhost/compiler/bootstrap-stage3.sh
+
+.PHONY: bootstrap-stage3-js bootstrap-stage3-wasm
+bootstrap-stage3-js: build
+	@./selfhost/compiler/bootstrap-stage3-target.sh js
+
+bootstrap-stage3-wasm: build
+	@./selfhost/compiler/bootstrap-stage3-target.sh wasi
 
 # Self-hosting readiness gate (Phase 54): the stage2 checker matches stage1
 # byte-for-byte on the compiler's OWN multi-file source (imports resolved,

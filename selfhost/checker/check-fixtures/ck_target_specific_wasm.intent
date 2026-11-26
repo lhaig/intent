@@ -1,0 +1,6 @@
+module ck_target_specific_wasm version "1.0.0";
+
+@target_specific("rust", "wasm", "js")
+test "warn on wasm" {
+    assert(true);
+}

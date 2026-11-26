@@ -1,10 +1,16 @@
 package compiler
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/lhaig/intent/internal/backend"
 	"github.com/lhaig/intent/internal/checker"
@@ -12,10 +18,13 @@ import (
 	"github.com/lhaig/intent/internal/parser"
 )
 
+// WASITarget is the command ABI for building WebAssembly executables.
+const WASITarget = "wasm-wasi"
+
 // getBackend returns the appropriate backend for the given target
 func getBackend(target string) (backend.Backend, error) {
 	switch target {
-	case "rust":
+	case "rust", WASITarget:
 		return &backend.RustBackend{}, nil
 	case "js":
 		return &backend.JSBackend{}, nil
@@ -48,16 +57,6 @@ func asyncFunctionNames(prog *ir.Program) []string {
 	return names
 }
 
-func asyncFunctionNamesInModule(mod *ir.Module) []string {
-	var names []string
-	for _, f := range mod.Functions {
-		if f.IsAsync {
-			names = append(names, f.Name)
-		}
-	}
-	return names
-}
-
 // externFunctionNames returns the names of any extern (FFI) function
 // declarations across the program. Used to reject FFI on non-Rust targets.
 // Phase 15 / ADR 0028.
@@ -67,14 +66,6 @@ func externFunctionNames(prog *ir.Program) []string {
 		for _, ext := range mod.ExternFunctions {
 			names = append(names, ext.Name)
 		}
-	}
-	return names
-}
-
-func externFunctionNamesInModule(mod *ir.Module) []string {
-	var names []string
-	for _, ext := range mod.ExternFunctions {
-		names = append(names, ext.Name)
 	}
 	return names
 }
@@ -90,14 +81,6 @@ func testNames(prog *ir.Program) []string {
 		for _, t := range mod.Tests {
 			names = append(names, t.Name)
 		}
-	}
-	return names
-}
-
-func testNamesInModule(mod *ir.Module) []string {
-	var names []string
-	for _, t := range mod.Tests {
-		names = append(names, t.Name)
 	}
 	return names
 }
@@ -133,55 +116,8 @@ func EmitToTarget(source, target, baseName string, opts backend.BuildOptions) er
 		return fmt.Errorf("compilation errors:\n%s", checkResult.Diagnostics.Format("input"))
 	}
 
-	// Lower to IR
 	mod := ir.Lower(prog, checkResult)
-
-	// Handle binary targets (WASM)
-	if target == "wasm" {
-		if names := asyncFunctionNamesInModule(mod); len(names) > 0 {
-			return fmt.Errorf("async functions are not supported on the wasm target (found: %v); use --target rust or --target js", names)
-		}
-		if names := externFunctionNamesInModule(mod); len(names) > 0 {
-			return fmt.Errorf("extern (Rust FFI) declarations are not supported on the wasm target (found: %v); use --target rust", names)
-		}
-		if names := testNamesInModule(mod); len(names) > 0 {
-			return fmt.Errorf("test declarations are not supported on the wasm target (found: %v); use --target rust or --target js (phase 16 / ADR 0029)", names)
-		}
-		bbe, err := getBinaryBackend(target)
-		if err != nil {
-			return err
-		}
-		wasmBytes := bbe.GenerateBytes(mod, opts)
-		outPath := baseName + ".wasm"
-		if err := os.WriteFile(outPath, wasmBytes, 0644); err != nil {
-			return fmt.Errorf("failed to write output file: %w", err)
-		}
-		fmt.Printf("Wrote %s\n", outPath)
-		return nil
-	}
-
-	// Reject extern declarations on the JS target — Rust FFI is Rust-only.
-	if target == "js" {
-		if names := externFunctionNamesInModule(mod); len(names) > 0 {
-			return fmt.Errorf("extern (Rust FFI) declarations are not supported on the js target (found: %v); use --target rust", names)
-		}
-	}
-
-	// Handle text targets (Rust, JS)
-	be, err := getBackend(target)
-	if err != nil {
-		return err
-	}
-	code := be.Generate(mod, opts)
-
-	ext := getFileExtension(target)
-	outPath := baseName + ext
-	if err := os.WriteFile(outPath, []byte(code), 0644); err != nil {
-		return fmt.Errorf("failed to write output file: %w", err)
-	}
-
-	fmt.Printf("Wrote %s\n", outPath)
-	return nil
+	return emitToTarget(&ir.Program{Modules: []*ir.Module{mod}}, target, baseName, opts, false)
 }
 
 // EmitProjectToTarget compiles a multi-file project to the given target and writes output file
@@ -214,55 +150,95 @@ func EmitProjectToTarget(entryPath, target, baseName string, opts backend.BuildO
 		return fmt.Errorf("compilation errors:\n%s", checkResult.Diagnostics.Format(entryPath))
 	}
 
-	// Lower to IR
 	prog := ir.LowerAll(allModules, sortedPaths, checkResult, registry.PackageDirs())
+	return emitToTarget(prog, target, baseName, opts, true)
+}
 
-	// Handle binary targets (WASM)
-	if target == "wasm" {
+func emitToTarget(prog *ir.Program, target, baseName string, opts backend.BuildOptions, multi bool) error {
+	switch target {
+	case "wasm", WASITarget:
 		if names := asyncFunctionNames(prog); len(names) > 0 {
 			return fmt.Errorf("async functions are not supported on the wasm target (found: %v); use --target rust or --target js", names)
 		}
 		if names := externFunctionNames(prog); len(names) > 0 {
 			return fmt.Errorf("extern (Rust FFI) declarations are not supported on the wasm target (found: %v); use --target rust", names)
 		}
-		if names := testNames(prog); len(names) > 0 {
-			return fmt.Errorf("test declarations are not supported on the wasm target (found: %v); use --target rust or --target js (phase 16 / ADR 0029)", names)
-		}
-		bbe, err := getBinaryBackend(target)
-		if err != nil {
-			return err
-		}
-		wasmBytes := bbe.GenerateAllBytes(prog, opts)
-		outPath := baseName + ".wasm"
-		if err := os.WriteFile(outPath, wasmBytes, 0644); err != nil {
-			return fmt.Errorf("failed to write output file: %w", err)
-		}
-		fmt.Printf("Wrote %s (multi-file)\n", outPath)
-		return nil
-	}
-
-	// Reject extern declarations on the JS target.
-	if target == "js" {
+	case "js":
 		if names := externFunctionNames(prog); len(names) > 0 {
 			return fmt.Errorf("extern (Rust FFI) declarations are not supported on the js target (found: %v); use --target rust", names)
 		}
 	}
 
-	// Handle text targets (Rust, JS)
-	be, err := getBackend(target)
+	outPath := baseName + getFileExtension(target)
+	if target == "wasm" {
+		if names := testNames(prog); len(names) > 0 {
+			return fmt.Errorf("test declarations are not supported on the wasm target (found: %v); use --target rust or --target js (phase 16 / ADR 0029)", names)
+		}
+		backend, err := getBinaryBackend(target)
+		if err != nil {
+			return err
+		}
+		return writeTargetOutput(outPath, backend.GenerateAllBytes(prog, opts), multi)
+	}
+
+	backend, err := getBackend(target)
 	if err != nil {
 		return err
 	}
-	code := be.GenerateAll(prog, opts)
+	var source string
+	if multi {
+		source = backend.GenerateAll(prog, opts)
+	} else {
+		source = backend.Generate(prog.Modules[0], opts)
+	}
+	if target == WASITarget {
+		return BuildWASIFromRust(source, baseName)
+	}
+	return writeTargetOutput(outPath, []byte(source), multi)
+}
 
-	ext := getFileExtension(target)
-	outPath := baseName + ext
-	if err := os.WriteFile(outPath, []byte(code), 0644); err != nil {
+func writeTargetOutput(path string, data []byte, multi bool) error {
+	if err := os.WriteFile(path, data, 0644); err != nil {
 		return fmt.Errorf("failed to write output file: %w", err)
 	}
-
-	fmt.Printf("Wrote %s (multi-file)\n", outPath)
+	if multi {
+		fmt.Printf("Wrote %s (multi-file)\n", path)
+	} else {
+		fmt.Printf("Wrote %s\n", path)
+	}
 	return nil
+}
+
+// WriteSelfHostedWasm decodes the Intent emitter's stdout into a bare module.
+// Codepoints 0–255 represent bytes. A float token holds its original decimal
+// spelling so it gets the same correctly rounded encoding on any host.
+func WriteSelfHostedWasm(encoded, baseName string) error {
+	result := make([]byte, 0, len(encoded))
+	for encoded != "" {
+		character, width := utf8.DecodeRuneInString(encoded)
+		encoded = encoded[width:]
+		switch {
+		case character <= 255:
+			result = append(result, byte(character))
+		case character == 256:
+			literal, rest, ok := strings.Cut(encoded, "\u0101")
+			if !ok {
+				return fmt.Errorf("unterminated float literal in self-hosted WebAssembly output")
+			}
+			value, err := strconv.ParseFloat(literal, 64)
+			if err != nil {
+				return fmt.Errorf("invalid float literal in self-hosted WebAssembly output: %w", err)
+			}
+			result = binary.LittleEndian.AppendUint64(result, math.Float64bits(value))
+			encoded = rest
+		default:
+			return fmt.Errorf("unexpected codepoint %U in self-hosted WebAssembly output", character)
+		}
+	}
+	if !bytes.HasPrefix(result, []byte("\x00asm\x01\x00\x00\x00")) {
+		return fmt.Errorf("invalid self-hosted WebAssembly module header")
+	}
+	return writeTargetOutput(baseName+".wasm", result, false)
 }
 
 // BuildToTarget compiles source to the given target and produces a binary.
@@ -271,11 +247,7 @@ func BuildToTarget(source, target, baseName string, opts backend.BuildOptions) e
 	switch target {
 	case "rust":
 		return Build(source, baseName, opts)
-	case "js":
-		// For JS, just emit the source (no binary build step)
-		return EmitToTarget(source, target, baseName, opts)
-	case "wasm":
-		// Direct WASM emission - no Rust toolchain required
+	case "js", "wasm", WASITarget:
 		return EmitToTarget(source, target, baseName, opts)
 	default:
 		return fmt.Errorf("unknown target: %s", target)
@@ -287,74 +259,41 @@ func BuildProjectToTarget(entryPath, target, baseName string, opts backend.Build
 	switch target {
 	case "rust":
 		return BuildProject(entryPath, baseName, opts)
-	case "js":
-		return EmitProjectToTarget(entryPath, target, baseName, opts)
-	case "wasm":
-		// Direct WASM emission - no Rust toolchain required
+	case "js", "wasm", WASITarget:
 		return EmitProjectToTarget(entryPath, target, baseName, opts)
 	default:
 		return fmt.Errorf("unknown target: %s", target)
 	}
 }
 
-// buildWasmViaRust compiles single-file source to WASM via Rust (legacy path).
-// This is retained for cases where the full Rust toolchain produces more optimized output.
-func buildWasmViaRust(source, baseName string) error {
-	res := Compile(source)
-	if res.Diagnostics != nil && res.Diagnostics.HasErrors() {
-		return fmt.Errorf("compilation errors:\n%s", res.Diagnostics.Format("input"))
-	}
-
-	return buildWasmFromRust(res.RustSource, baseName)
-}
-
-// buildWasmFromRust builds WASM from Rust source
-func buildWasmFromRust(rustSource, baseName string) error {
-	// Create temp directory for Cargo project
-	tmpDir, err := os.MkdirTemp("", "intent-wasm-build-*")
+// BuildWASIFromRust links the generated Rust with the WASI preview 1 runtime.
+// Use the same crate and relative source names in both bootstrap stages so
+// source locations embedded by rustc are independent of the temporary path.
+func BuildWASIFromRust(rustSource, baseName string) error {
+	tmpDir, err := os.MkdirTemp("", "intent-wasi-build-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temp dir: %w", err)
+		return fmt.Errorf("failed to create WASI build directory: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// Write Cargo.toml with wasm target. Single-file wasm-via-rust path
-	// does not carry an intent.toml context, so no user rust_dependencies.
-	cargoToml := buildCargoToml(rustSource, true, nil)
-	if err := os.WriteFile(filepath.Join(tmpDir, "Cargo.toml"), []byte(cargoToml), 0644); err != nil {
-		return fmt.Errorf("failed to write Cargo.toml: %w", err)
+	if err := os.WriteFile(filepath.Join(tmpDir, "main.rs"), []byte(rustSource), 0644); err != nil {
+		return fmt.Errorf("failed to write WASI build input: %w", err)
 	}
-
-	// Create src directory and write lib.rs (not main.rs for WASM)
-	srcDir := filepath.Join(tmpDir, "src")
-	if err := os.MkdirAll(srcDir, 0755); err != nil {
-		return fmt.Errorf("failed to create src dir: %w", err)
+	rustc := os.Getenv("RUSTC")
+	if rustc == "" {
+		rustc = "rustc"
 	}
-
-	if err := os.WriteFile(filepath.Join(srcDir, "lib.rs"), []byte(rustSource), 0644); err != nil {
-		return fmt.Errorf("failed to write lib.rs: %w", err)
-	}
-
-	// Run cargo build --release --target wasm32-unknown-unknown
-	fmt.Printf("Compiling to WASM via Rust (this may take a moment)...\n")
-	cmd := exec.Command("cargo", "build", "--release", "--target", "wasm32-unknown-unknown")
+	cmd := exec.Command(rustc, "--target", "wasm32-wasip1", "--edition", "2021",
+		"--crate-name", "intent_output", "-C", "opt-level=3", "-C", "strip=debuginfo",
+		"main.rs", "-o", "intent_output.wasm")
 	cmd.Dir = tmpDir
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("cargo build failed: %w (make sure wasm32-unknown-unknown target is installed with: rustup target add wasm32-unknown-unknown)", err)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("WASI build failed: %w (Rust target required: rustup target add wasm32-wasip1)\n%s", err, output)
 	}
 
-	// Copy wasm file to output path
-	wasmSrc := filepath.Join(tmpDir, "target", "wasm32-unknown-unknown", "release", "intent_output.wasm")
-	wasmBytes, err := os.ReadFile(wasmSrc)
+	wasmBytes, err := os.ReadFile(filepath.Join(tmpDir, "intent_output.wasm"))
 	if err != nil {
-		return fmt.Errorf("failed to read built wasm: %w", err)
+		return fmt.Errorf("failed to read WASI executable: %w", err)
 	}
-
-	outPath := baseName + ".wasm"
-	if err := os.WriteFile(outPath, wasmBytes, 0644); err != nil {
-		return fmt.Errorf("failed to write output wasm: %w", err)
-	}
-
-	fmt.Printf("Built %s\n", outPath)
-	return nil
+	return writeTargetOutput(baseName+".wasm", wasmBytes, false)
 }

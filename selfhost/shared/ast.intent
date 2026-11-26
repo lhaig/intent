@@ -63,6 +63,19 @@ public function ex_int() returns Int {
     return 1;
 }
 
+// Keep integer source digits across hosts whose numeric value cannot represent
+// every Int. Synthetic AST nodes can use the numeric value directly.
+public function canonical_integer(text: String, value: Int) returns String {
+    if text == "" {
+        return value.to_string();
+    }
+    let mutable first: Int = 0;
+    while first + 1 < len(text) and text[first] == '0' {
+        first = first + 1;
+    }
+    return text[first..len(text)];
+}
+
 public function ex_string() returns Int {
     return 2;
 }
@@ -193,6 +206,8 @@ public entity Expr {
     // (no constructor signature change).
     field line: Int;
     field column: Int;
+    // The project checker sets this on field nodes to resolve import aliases.
+    field source_module: Int;
 
     constructor(kind: Int, int_value: Int, str_value: String, bool_value: Bool, name: String, children: Array<Expr>) {
         self.kind = kind;
@@ -205,6 +220,7 @@ public entity Expr {
         self.lambda_params = empty_param_array();
         self.line = 0;
         self.column = 0;
+        self.source_module = 0;
     }
 }
 
@@ -587,6 +603,33 @@ public entity IntentBlock {
     }
 }
 
+public entity TestAnnotation {
+    field name: String;
+    field args: Array<String>;
+    field line: Int;
+    field column: Int;
+
+    constructor(name: String, args: Array<String>, line: Int, column: Int) {
+        self.name = name;
+        self.args = args;
+        self.line = line;
+        self.column = column;
+    }
+
+    method source() returns String {
+        let mutable text: String = "@" + self.name + "(";
+        let mutable i: Int = 0;
+        while i < len(self.args) {
+            if i > 0 {
+                text = text + ", ";
+            }
+            text = text + "\"" + self.args[i] + "\"";
+            i = i + 1;
+        }
+        return text + ")";
+    }
+}
+
 public entity TestDecl {
     field name: String;
     field body: Block;
@@ -595,9 +638,7 @@ public entity TestDecl {
     field comments_before: Array<String>;
     // Phase 42: `async test "..." { ... }` — the async modifier.
     field is_async: Bool;
-    // Phase 44: `@name("arg", ...)` annotations before the test keyword.
-    // Each element is the full canonical annotation string, e.g. `@target_specific("rust", "js")`.
-    field annotations: Array<String>;
+    field annotations: Array<TestAnnotation>;
 
     constructor(name: String, body: Block, line: Int, comments_before: Array<String>) {
         self.name = name;
@@ -605,9 +646,14 @@ public entity TestDecl {
         self.line = line;
         self.comments_before = comments_before;
         self.is_async = false;
-        self.annotations = empty_string_array();
+        self.annotations = empty_test_annotation_array();
         self.column = 0;
     }
+}
+
+function empty_test_annotation_array() returns Array<TestAnnotation> {
+    let annotations: Array<TestAnnotation> = [];
+    return annotations;
 }
 
 public entity ExternDecl {
@@ -641,6 +687,23 @@ public entity ExternDecl {
 // will need either to attach line/column to each decl or move to a single
 // Array<TopLevelDecl> sequence. Per-kind arrays match Phase 33's pattern
 // for `imports` / `functions` and keep this phase's diff narrow.
+// An import qualifier and the public declarations contributed by one module.
+public entity QualifiedImport {
+    field source_module: Int;
+    field qualifier: String;
+    field functions: Array<String>;
+    field entities: Array<String>;
+    field entities_without_constructor: Array<String>;
+
+    constructor(source_module: Int, qualifier: String, functions: Array<String>, entities: Array<String>, entities_without_constructor: Array<String>) {
+        self.source_module = source_module;
+        self.qualifier = qualifier;
+        self.functions = functions;
+        self.entities = entities;
+        self.entities_without_constructor = entities_without_constructor;
+    }
+}
+
 public entity Program {
     field module_decl: ModuleDecl;
     field imports: Array<ImportDecl>;
@@ -659,6 +722,7 @@ public entity Program {
     // round-trips.
     field trailing_comments: Array<String>;
     field error: String;
+    field qualified_imports: Array<QualifiedImport>;
 
     constructor(module_decl: ModuleDecl, imports: Array<ImportDecl>, functions: Array<FunctionDecl>, entities: Array<EntityDecl>, enums: Array<EnumDecl>, traits: Array<TraitDecl>, impls: Array<ImplDecl>, intent_blocks: Array<IntentBlock>, tests: Array<TestDecl>, externs: Array<ExternDecl>, trailing_comments: Array<String>, error: String) {
         self.module_decl = module_decl;
@@ -673,7 +737,13 @@ public entity Program {
         self.externs = externs;
         self.trailing_comments = trailing_comments;
         self.error = error;
+        self.qualified_imports = empty_qualified_imports();
     }
+}
+
+function empty_qualified_imports() returns Array<QualifiedImport> {
+    let imports: Array<QualifiedImport> = [];
+    return imports;
 }
 
 // --- Helpers ----------------------------------------------------------------

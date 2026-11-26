@@ -188,6 +188,7 @@ func CheckAll(registry map[string]*ast.Program, sortedPaths []string, packageDir
 
 	// Pass 1: Register public symbols from all files
 	publicSymbols := make(map[string]*ModuleSymbols) // moduleName -> symbols
+	symbolsByPath := make(map[string]*ModuleSymbols, len(sortedPaths))
 
 	for _, filePath := range sortedPaths {
 		prog := registry[filePath]
@@ -322,6 +323,7 @@ func CheckAll(registry map[string]*ast.Program, sortedPaths []string, packageDir
 			}
 		}
 
+		symbolsByPath[filePath] = modSyms
 		publicSymbols[modName] = modSyms
 		// Also register by declared module name (e.g., "attractor_validation" vs file "validation")
 		if prog.Module != nil && prog.Module.Name != "" && prog.Module.Name != modName {
@@ -330,67 +332,32 @@ func CheckAll(registry map[string]*ast.Program, sortedPaths []string, packageDir
 	}
 
 	// Pass 2: Type-check each file with cross-file context
+	importPaths := ModuleImportPaths(registry, sortedPaths, pkgDirs)
 	for _, filePath := range sortedPaths {
 		prog := registry[filePath]
 		if prog == nil {
 			continue
 		}
 
-		// Build moduleImports for this file: for each import, look up the module's public symbols
-		// Register by both file-derived name and declared module name
 		moduleImports := make(map[string]*ModuleSymbols)
-		for _, imp := range prog.Imports {
-			if imp.IsPackage {
-				// Package import: merge all public symbols from package modules
-				// under the package name (e.g., "types_pkg")
-				pkgBase := strings.SplitN(imp.PackageName, ".", 2)[0]
-				merged := &ModuleSymbols{
-					Functions:     make(map[string]*FuncInfo),
-					Entities:      make(map[string]*EntityInfo),
-					Enums:         make(map[string]*EnumInfo),
-					Traits:        make(map[string]*TraitInfo),
-					FunctionDecls: make(map[string]*ast.FunctionDecl),
-					EntityDecls:   make(map[string]*ast.EntityDecl),
-					EnumDecls:     make(map[string]*ast.EnumDecl),
-				}
-				// Collect symbols from all modules that might belong to this package
-				for symName, syms := range publicSymbols {
-					// Include the package-level symbols and any individual modules
-					if symName == pkgBase {
-						mergeModuleSymbols(merged, syms)
-					}
-				}
-				// Also check each sorted path for files belonging to this package
-				for _, sp := range sortedPaths {
-					if !isFileInPackage(sp, pkgBase, pkgDirs) {
-						continue
-					}
-					mn := moduleNameFromPath(sp)
-					if syms, ok := publicSymbols[mn]; ok {
-						mergeModuleSymbols(merged, syms)
-					}
-				}
-				moduleImports[pkgBase] = merged
-			} else {
-				importedModName := strings.TrimSuffix(filepath.Base(imp.Path), ".intent")
-				if syms, ok := publicSymbols[importedModName]; ok {
-					moduleImports[importedModName] = syms
-					// Also look up the declared module name from the imported program
-					importedProg := registry[imp.Path]
-					if importedProg == nil {
-						// Try resolving relative to current file directory
-						for regPath, regProg := range registry {
-							if strings.TrimSuffix(filepath.Base(regPath), ".intent") == importedModName {
-								importedProg = regProg
-								break
-							}
-						}
-					}
-					if importedProg != nil && importedProg.Module != nil && importedProg.Module.Name != importedModName {
-						moduleImports[importedProg.Module.Name] = syms
-					}
-				}
+		for name, targets := range importPaths[filePath] {
+			if len(targets) == 1 {
+				moduleImports[name] = symbolsByPath[targets[0]]
+				continue
 			}
+			merged := &ModuleSymbols{
+				Functions:     make(map[string]*FuncInfo),
+				Entities:      make(map[string]*EntityInfo),
+				Enums:         make(map[string]*EnumInfo),
+				Traits:        make(map[string]*TraitInfo),
+				FunctionDecls: make(map[string]*ast.FunctionDecl),
+				EntityDecls:   make(map[string]*ast.EntityDecl),
+				EnumDecls:     make(map[string]*ast.EnumDecl),
+			}
+			for _, target := range targets {
+				mergeModuleSymbols(merged, symbolsByPath[target])
+			}
+			moduleImports[name] = merged
 		}
 
 		// Create checker for this file

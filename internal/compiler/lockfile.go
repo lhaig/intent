@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -26,15 +27,23 @@ type Lockfile struct {
 type LockedPackage struct {
 	Name         string
 	Version      Version
-	Source       string   // canonical form: "git+<url>" or "path+<relpath>"
-	Rev          string   // git commit hash (empty for path sources)
+	Source       string   // canonical git+, path+, or registry+ URL
+	Rev          string   // git commit or registry archive digest (empty for path sources)
 	Checksum     string   // "sha256:<hex>" of the cached tree (TreeHash)
 	Dependencies []string // direct dep entries, format "<name> <version>"
+}
+
+// IsRegistry identifies a lockfile entry fetched from a versioned registry.
+func (p LockedPackage) IsRegistry() bool {
+	return strings.HasPrefix(p.Source, registrySourcePrefix)
 }
 
 // CanonicalSource renders a DependencySpec as the lockfile `source` string.
 func CanonicalSource(d DependencySpec) string {
 	switch {
+	case d.IsRegistry():
+		base, _ := canonicalRegistryURL(d.Registry)
+		return registrySourcePrefix + base
 	case d.IsGit():
 		return "git+" + gitURL(d.Git)
 	case d.IsPath():
@@ -144,7 +153,23 @@ func WriteLockfile(path string, l *Lockfile) error {
 		}
 		sb.WriteString("\n")
 	}
-	return os.WriteFile(path, []byte(sb.String()), 0644)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".intent-lock-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(sb.String()); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // ReadLockfile parses an intent.lock from disk. Strict on the format version
@@ -161,12 +186,25 @@ func parseLockfile(data []byte) (*Lockfile, error) {
 	lines := strings.Split(string(data), "\n")
 	lock := &Lockfile{}
 	var cur *LockedPackage
+	seen := make(map[string]bool)
 
 	commit := func() error {
 		if cur != nil {
 			// Validate required fields on commit.
 			if cur.Name == "" || cur.Source == "" {
 				return fmt.Errorf("lockfile: [[package]] entry missing name or source")
+			}
+			if seen[cur.Name] {
+				return fmt.Errorf("lockfile contains duplicate package %q", cur.Name)
+			}
+			seen[cur.Name] = true
+			if cur.IsRegistry() {
+				if _, err := canonicalRegistryURL(strings.TrimPrefix(cur.Source, registrySourcePrefix)); err != nil {
+					return err
+				}
+				if _, err := ParseChecksum("sha256:" + cur.Rev); err != nil || cur.Checksum == "" {
+					return fmt.Errorf("registry package %q in lockfile requires an archive revision and tree checksum", cur.Name)
+				}
 			}
 			lock.Packages = append(lock.Packages, *cur)
 		}

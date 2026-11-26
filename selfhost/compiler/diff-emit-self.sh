@@ -18,11 +18,18 @@
 #
 # Usage:  ./selfhost/compiler/diff-emit-self.sh   (from anywhere)
 #         make diff-emit-self
+#         make diff-emit-self-js-host  (run stage2 on Node.js and compare Rust output)
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 INTENTC="$ROOT/intentc"
+HOST_TARGET=${1:-rust}
+case "$HOST_TARGET" in
+  rust) ;;
+  js) command -v node >/dev/null 2>&1 || { echo "Node.js is required for the JS host gate" >&2; exit 2; } ;;
+  *) echo "Usage: $0 [rust|js]" >&2; exit 2 ;;
+esac
 
 if [ ! -x "$INTENTC" ]; then
   echo "intentc not built; running make build..." >&2
@@ -37,13 +44,24 @@ CORPUS=(
   "selfhost/linter/lint_main.intent"
 )
 
-# Build the stage2 compiler binary once; reuse it across the corpus.
+# Build the stage2 compiler once and reuse it across the corpus.
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/intent-diff-emit-self.XXXXXX")
 trap 'rm -rf "$BUILD_DIR"' EXIT
-if ! ( cd "$BUILD_DIR" && "$INTENTC" build --target rust "$ROOT/selfhost/compiler/compile_main.intent" ) >"$BUILD_DIR/build.log" 2>&1; then
+if ! ( cd "$BUILD_DIR" && "$INTENTC" build --target "$HOST_TARGET" "$ROOT/selfhost/compiler/compile_main.intent" ) >"$BUILD_DIR/build.log" 2>&1; then
   echo "stage2 compiler build failed:" >&2
   tail -20 "$BUILD_DIR/build.log" >&2
   exit 2
+fi
+if [ "$HOST_TARGET" = js ]; then
+  if [ ! -s "$BUILD_DIR/compile_main.js" ]; then
+    echo "build succeeded but JavaScript was not written to $BUILD_DIR/compile_main.js" >&2
+    exit 2
+  fi
+  cat >"$BUILD_DIR/compile_main" <<'SH'
+#!/usr/bin/env sh
+exec node "$(dirname "$0")/compile_main.js" "$@"
+SH
+  chmod +x "$BUILD_DIR/compile_main"
 fi
 if [ ! -x "$BUILD_DIR/compile_main" ]; then
   echo "build succeeded but binary not found at $BUILD_DIR/compile_main" >&2
@@ -85,5 +103,5 @@ if [ "$fail" -ne 0 ]; then
   echo "Summary: FULL self-hosting gate FAILED (stage2 self-emit diverges from stage1)" >&2
   exit 1
 fi
-echo "Summary: $pass/${#CORPUS[@]} EQUAL — the stage2 compiler emits the whole toolchain (incl. itself) byte-for-byte"
+echo "Summary: $pass/${#CORPUS[@]} EQUAL — stage2 ($HOST_TARGET host) emits the whole toolchain's Rust byte-for-byte"
 exit 0

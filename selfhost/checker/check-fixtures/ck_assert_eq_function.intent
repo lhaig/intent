@@ -1,0 +1,22 @@
+module ck_assert_eq_function version "1.0.0";
+
+function bad_parameter(f: Fn(Int) -> Int, fs: Array<Fn(Int) -> Int>) returns Void {
+    assert_eq(f, f);
+    assert_eq(fs, fs);
+}
+
+function bad_return(f: Fn(Int) -> Fn(Bool) -> Bool) returns Void {
+    assert_eq(f(0), f(0));
+}
+
+function doubled(n: Int) returns Int {
+    return n * 2;
+}
+
+test "closures cannot be compared" {
+    let f: Fn(Int) -> Int = |x: Int| => x + 1;
+    assert_eq(f, |x: Int| -> Int => x);
+    assert_eq(f, |x: Bool| => x);
+    assert_eq(|s: String| => len(s), |s: String| => doubled(len(s)));
+    assert_eq(f(1), 2);
+}

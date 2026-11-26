@@ -1,0 +1,5 @@
+module package_entities version "1.0.0";
+
+public entity PkgMissing {}
+
+public entity Callable {}

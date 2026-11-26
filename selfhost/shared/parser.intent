@@ -12,6 +12,7 @@ public entity Parser {
     // to type_param_lines / type_param_columns on FunctionDecl and EntityDecl.
     field tp_lines: Array<Int>;
     field tp_columns: Array<Int>;
+    field source_module: Int;
 
     constructor(source: String) {
         self.tokens = shared_lexer.lex(source);
@@ -19,6 +20,7 @@ public entity Parser {
         self.error = "";
         self.tp_lines = shared_ast.empty_int_array();
         self.tp_columns = shared_ast.empty_int_array();
+        self.source_module = 0;
     }
 
     method at_end() returns Bool {
@@ -779,6 +781,7 @@ public entity Parser {
                         let mutable e_fld: Expr = Expr(shared_ast.ex_field(), 0, "", false, fld_name, children);
                         e_fld.line = fld.line;
                         e_fld.column = fld.column;
+                        e_fld.source_module = self.source_module;
                         e = e_fld;
                     } else {
                         if self.check_consume(shared_lexer.tk_question()) {
@@ -810,7 +813,7 @@ public entity Parser {
             let tok: Token = self.advance();
             let mutable children: Array<Expr> = [];
             // ADR 0054: literal positions (for arg-type / condition anchoring).
-            let mutable e_int: Expr = Expr(shared_ast.ex_int(), shared_ast.parse_int(tok.text), "", false, "", children);
+            let mutable e_int: Expr = Expr(shared_ast.ex_int(), shared_ast.parse_int(tok.text), tok.text, false, "", children);
             e_int.line = tok.line;
             e_int.column = tok.column;
             return e_int;
@@ -1426,36 +1429,24 @@ public entity Parser {
         return tdecl;
     }
 
-    // parse_test_annotations parses one or more `@name("arg", ...)` annotations
-    // that precede a test declaration. Returns a list of canonical annotation strings,
-    // e.g. `@target_specific("rust", "js")`. Each arg is stored with double quotes.
-    method parse_test_annotations() returns Array<String> {
-        let mutable anns: Array<String> = [];
+    // Preserve the @ token position and the unquoted argument lexemes.
+    method parse_test_annotations() returns Array<TestAnnotation> {
+        let mutable anns: Array<TestAnnotation> = [];
         while self.check(shared_lexer.tk_at()) {
-            self.advance();
+            let at_tok: Token = self.advance();
             let name_tok: Token = self.expect(shared_lexer.tk_ident(), "annotation name after '@'");
             self.expect(shared_lexer.tk_lparen(), "'(' after annotation name");
             let mutable args: Array<String> = [];
             if not self.check(shared_lexer.tk_rparen()) {
                 let arg0: Token = self.expect(shared_lexer.tk_string(), "annotation argument (string literal)");
-                args.push("\"" + self.unquote(arg0.text) + "\"");
+                args.push(self.unquote(arg0.text));
                 while self.check_consume(shared_lexer.tk_comma()) {
                     let argn: Token = self.expect(shared_lexer.tk_string(), "annotation argument (string literal)");
-                    args.push("\"" + self.unquote(argn.text) + "\"");
+                    args.push(self.unquote(argn.text));
                 }
             }
             self.expect(shared_lexer.tk_rparen(), "')' to close annotation");
-            let mutable ann: String = "@" + name_tok.text + "(";
-            let mutable argi: Int = 0;
-            while argi < len(args) {
-                if argi > 0 {
-                    ann = ann + ", ";
-                }
-                ann = ann + args[argi];
-                argi = argi + 1;
-            }
-            ann = ann + ")";
-            anns.push(ann);
+            anns.push(TestAnnotation(name_tok.text, args, at_tok.line, at_tok.column));
         }
         return anns;
     }
@@ -1464,7 +1455,7 @@ public entity Parser {
     // by an optional `async` modifier and a test declaration. Annotations are attached
     // to the resulting TestDecl. Called when the current token is `@`.
     method parse_annotated_test_decl(leading_comments: Array<String>) returns TestDecl {
-        let mutable anns: Array<String> = self.parse_test_annotations();
+        let anns: Array<TestAnnotation> = self.parse_test_annotations();
         let mutable is_async: Bool = false;
         if self.check(shared_lexer.kw_async_marker()) and self.peek_n(1) == shared_lexer.kw_test_marker() {
             self.advance();
@@ -1611,7 +1602,12 @@ public entity Parser {
 }
 
 public function parse(source: String) returns Program {
+    return parse_project_source(source, 0);
+}
+
+public function parse_project_source(source: String, source_module: Int) returns Program {
     let mutable p: Parser = Parser(source);
+    p.source_module = source_module;
     return p.parse_program();
 }
 

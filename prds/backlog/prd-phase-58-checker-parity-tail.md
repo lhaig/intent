@@ -4,12 +4,9 @@
 
 Phases 48/53 drove the self-hosted (stage2) checker to byte-equal parity with
 stage1 across the valid corpus plus every invalid fixture (`make diff-checker`
-100/100). This PRD collects the **remaining** stage1 diagnostics that the stage2
-checker does not yet reproduce. Every one is a **sound false negative** — the
-checker never emits a WRONG diagnostic; it only, in these narrow cases, emits
-FEWER than stage1 on certain INVALID inputs. None fire on any valid program, so
-none affect self-hosting or a release. They are catalogued here so the parity gap
-is explicit rather than silent (ADR 0056: Unknown → skip is always safe).
+100/100). Phase 58 covers the residual diagnostics listed below. The checker
+uses the same rule as [ADR 0056](../../docs/decisions/0056-self-hosted-expression-inference.md)
+when an expression's type cannot be determined.
 
 ## 2. Status
 
@@ -23,19 +20,24 @@ Each landed as a gate-verified slice (`make diff-checker` byte-equal, selfcheck-
 - **immutable-target checks** — per-binding mutability in the `Scope` + the five stage1
   diagnostics (assign / index-assign to an immutable var/array; push/set/remove on an immutable array/map).
 
-### Deferred — the low-value residual (all sound false negatives, corpus-invisible)
-A line was drawn under Phase 58 here: the following are each low-value and deferred.
-- **Built-in-method return typing** — `infer_expr_type` returns Unknown for built-in
-  receiver methods (Array/Map/String/Char/Result/Option); faithfully porting stage1's full
-  method-return table is high-effort and false-positive-prone for near-zero gain.
-- **Extern FFI-bridgeability messages** — the "not bridgeable across the FFI boundary"
-  messages for known-but-unbridgeable extern types (Map/entity/…); extern param/return
-  `unknown type` already ships (Phase 53).
-- **Module-qualified `entity 'X.Y' has no constructor`** — the non-qualified form ships
-  (Phase 53); the module-qualified variant needs the module-qualified constructor-call path.
-- **`@target_specific("wasm")` annotation warning** — needs annotation semantic checking in stage2.
-- **assert_eq on a function-typed operand** — inference returns Unknown for lambdas/function
-  refs, so it is naturally skipped (essentially a non-issue).
+### Shipped (2026-11-26)
+- **Extern FFI type diagnostics** — the checker matches stage1 for known extern
+  parameter and return types that the bridge rejects, including nested payloads.
+  `ck_extern_unbridgeable.intent` covers the diagnostics and a supported signature.
+
+- **Built-in-method return typing** — the checker uses the return types of Array,
+  Map, Ok/Err and Some/None predicates, String, Char, and primitive conversions.
+- **Module-qualified missing constructors** — both stages use the same import
+  bindings. The checker reports the source path for file and package aliases,
+  including qualified generic calls.
+- **Target annotations** — the checker reports the WASM warning and rejects unknown
+  targets and duplicate `@target_specific` annotations at the annotation position.
+- **Function operands in `assert_eq`** — function signatures use stage1 formatting
+  and comparable-type rules, including nested types, inferred lambdas, and
+  function-valued parameters and calls.
+
+`make diff-checker` matches 116 inputs. `make selfcheck-checker` matches all 13
+core source modules.
 
 ## 3. Non-goals
 

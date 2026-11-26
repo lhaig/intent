@@ -68,6 +68,11 @@ These are the commands that determine whether a change is actually done. Do not 
 | `make check-examples` | After parser, checker, or IR changes |
 | `make lint-examples` | After linter changes or new lint rule |
 | `make validate` | Before committing any non-trivial change. Includes `gofmt-check` matching the CI Format Check job exactly. |
+| `make diff-emit-self-js-host` | Verify that the Intent compiler running on Node.js emits byte-identical Rust for all four self-hosted tools. |
+| `make diff-emit-js` | Compare the Go and Intent compilers' JavaScript output across the example, compiler, and cross-package fixtures. |
+| `make diff-emit-wasm` | Compare the Go and Intent compilers' bare WebAssembly modules byte-for-byte and validate the modules in Node.js. |
+| `make bootstrap-stage3-js` | Run the compiler on Node.js and reproduce all four toolchain JavaScript files byte-for-byte. |
+| `make bootstrap-stage3-wasm` | Run the compiler as a WASI preview 1 command and reproduce all four toolchain `.wasm` files byte-for-byte. Requires Node.js and Rust's `wasm32-wasip1` target. |
 | `make gofmt-check` | Standalone gofmt verification — pre-flight before `git push` if you skipped `make validate`. |
 | `./intentc check <file.intent>` | When debugging a specific example |
 | `./intentc verify <file.intent>` | When changes might affect Z3 contract verification |

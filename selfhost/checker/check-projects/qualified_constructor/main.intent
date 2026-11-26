@@ -1,0 +1,13 @@
+module qualified_constructor version "1.0.0";
+
+import "library_path.intent";
+import "through.intent";
+import public_pkg;
+
+entry function main() returns Int {
+    library_path.Missing();
+    published.Generic<Int>(not_checked);
+    public_pkg.PkgMissing();
+    public_pkg.Callable();
+    return through.forward();
+}

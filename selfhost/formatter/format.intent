@@ -191,7 +191,7 @@ public function format_expr_inner(e: Expr) returns String {
         return "";
     }
     if e.kind == shared_ast.ex_int() {
-        return e.int_value.to_string();
+        return shared_ast.canonical_integer(e.str_value, e.int_value);
     }
     if e.kind == shared_ast.ex_float() {
         return e.str_value;
@@ -522,7 +522,7 @@ public function format_test_decl(t: TestDecl) returns String {
     let mutable out: String = "";
     let mutable ai: Int = 0;
     while ai < len(t.annotations) {
-        out = out + t.annotations[ai] + "\n";
+        out = out + t.annotations[ai].source() + "\n";
         ai = ai + 1;
     }
     let mutable prefix: String = "";

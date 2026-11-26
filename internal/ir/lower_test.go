@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/lhaig/intent/internal/ast"
@@ -585,6 +586,57 @@ entry function main() returns Int {
 	if got := box.Methods[0].ReturnType; got == nil || got.Name != "Int" {
 		t.Errorf("method 'get' return: expected Int, got %v", got)
 	}
+}
+
+func TestLowerOrdersGenericSpecializations(t *testing.T) {
+	const src = `module ordered version "1.0.0";
+entity ZBox<T> { constructor() {} }
+entity ABox<T> { constructor() {} }
+entity Ordinary {}
+function z_value<T>(value: T) returns T { return value; }
+function a_value<T>(value: T) returns T { return value; }
+entry function main() returns Int {
+    ZBox<String>();
+    ZBox<Int>();
+    ABox<Int>();
+    z_value<String>("s");
+    z_value<Int>(1);
+    a_value<Int>(1);
+    return 0;
+}
+`
+	checkOrder := func(t *testing.T, mod *Module) {
+		t.Helper()
+		wantEntities := []string{"Ordinary", "ABox__Int", "ZBox__Int", "ZBox__String"}
+		if got := entityNames(mod); !slices.Equal(got, wantEntities) {
+			t.Errorf("entity order = %v, want %v", got, wantEntities)
+		}
+		var functions []string
+		for _, fn := range mod.Functions {
+			functions = append(functions, fn.Name)
+		}
+		wantFunctions := []string{"main", "a_value__Int", "z_value__Int", "z_value__String"}
+		if !slices.Equal(functions, wantFunctions) {
+			t.Errorf("function order = %v, want %v", functions, wantFunctions)
+		}
+	}
+	t.Run("single file", func(t *testing.T) {
+		checkOrder(t, parseAndLower(t, src))
+	})
+	t.Run("project", func(t *testing.T) {
+		const path = "ordered.intent"
+		p := parser.New(src)
+		registry := map[string]*ast.Program{path: p.Parse()}
+		if p.Diagnostics().HasErrors() {
+			t.Fatal(p.Diagnostics().Format(path))
+		}
+		paths := []string{path}
+		result := checker.CheckAll(registry, paths, nil)
+		if result.Diagnostics.HasErrors() {
+			t.Fatal(result.Diagnostics.Format(path))
+		}
+		checkOrder(t, LowerAll(registry, paths, result, nil).Modules[0])
+	})
 }
 
 func entityNames(mod *Module) []string {

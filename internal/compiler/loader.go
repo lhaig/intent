@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"net/http"
 	"path/filepath"
 )
 
@@ -14,7 +15,9 @@ type GitFsLoader struct {
 	Cache   *PackageCache
 	// Root is the absolute path to the directory containing the project's
 	// intent.toml. Path dependencies are resolved relative to it.
-	Root string
+	Root           string
+	RegistryClient *http.Client
+	Locked         *Lockfile
 }
 
 // LoadAt implements ManifestLoader. For git sources it picks the highest tag
@@ -25,11 +28,55 @@ func (l *GitFsLoader) LoadAt(name string, source DependencySpec, min Version) (*
 	if source.IsPath() {
 		return l.loadPath(name, source)
 	}
+	if source.IsRegistry() {
+		return l.loadRegistry(name, source, min)
+	}
 	if !source.IsGit() {
 		return nil, Version{}, "", fmt.Errorf("dependency %q uses the bare-version short form, which is unsupported by the resolver (ADR 0039). Convert it to `%s = { git = \"<url>\", version = %q }` or `%s = { path = \"<dir>\" }`",
 			name, name, source.Version, name)
 	}
 	return l.loadGit(name, source, min)
+}
+
+func (l *GitFsLoader) loadRegistry(name string, source DependencySpec, min Version) (*Manifest, Version, string, error) {
+	client := l.RegistryClient
+	if client == nil {
+		client = defaultRegistryClient
+	}
+	var chosen registryRelease
+	found := false
+	if l.Locked != nil {
+		for _, p := range l.Locked.Packages {
+			if p.Name == name && p.Source == CanonicalSource(source) && p.Version.Major == min.Major && p.Version.Compare(min) >= 0 {
+				chosen = registryRelease{p.Version, p.Rev, p.Checksum}
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		releases, err := listRegistryReleases(client, source.Registry, name)
+		if err != nil {
+			return nil, Version{}, "", err
+		}
+		chosen, found = latestRegistryRelease(releases, min, false)
+	}
+	if !found {
+		return nil, Version{}, "", fmt.Errorf("registry has no %s release at major %d >= %s", name, min.Major, min)
+	}
+	dir, err := l.Cache.installRegistryRelease(client, source.Registry, name, chosen)
+	if err != nil {
+		return nil, Version{}, "", err
+	}
+	m, err := LoadManifest(dir)
+	if err != nil {
+		return nil, Version{}, "", err
+	}
+	v, err := ParseVersion(m.Package.Version)
+	if err != nil || m.Package.Name != name || v != chosen.version {
+		return nil, Version{}, "", fmt.Errorf("registry release %s@%s declares %s@%s", name, chosen.version, m.Package.Name, m.Package.Version)
+	}
+	return m, chosen.version, chosen.revision, nil
 }
 
 func (l *GitFsLoader) loadPath(name string, source DependencySpec) (*Manifest, Version, string, error) {

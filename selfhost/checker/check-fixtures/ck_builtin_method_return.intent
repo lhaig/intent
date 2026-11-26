@@ -1,0 +1,17 @@
+module ck_builtin_method_return version "1.0.0";
+
+function wrong_types(items: Map<String, Int>, r: Result<Int, String>, o: Option<Int>) returns Void {
+    let length: String = "ab".trim().len();
+    let parts: Int = "a,b".split(",");
+    let value: String = items.get("a", 0);
+    let keys: Bool = items.keys();
+    let wrong_key_type: Array<Int> = items.keys();
+    let present: String = items.contains("a");
+    let available: Int = r.is_ok();
+    let empty: String = o.is_none();
+    let digit: Int = '1'.is_digit();
+    let codepoint: Bool = 'a'.to_codepoint();
+    let stringified: Int = 1.to_string();
+    let mutable values: Array<Int> = [];
+    let added: Bool = values.push(1);
+}

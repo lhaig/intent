@@ -1,10 +1,8 @@
 // selfhost/compiler/compile_main.intent — Phase 55 / ADR 0059 stage2 compiler CLI.
 //
 // The stage2 self-hosted compiler as an invokable tool. It reads one or more
-// .intent files (argv[1..]), parses each, lowers the AST to IR, emits Rust, and
-// prints it to stdout. The Go harness (`intentc build --emit --self-hosted`)
-// builds this binary, runs it, strips the single trailing newline print() adds,
-// and writes the result to <base>.rs — byte-equal with stage1 `intentc build --emit`.
+// .intent files, parses each, lowers the AST to IR, and prints generated Rust
+// or JavaScript, or serialized WebAssembly bytes. The Go harness writes the artifact.
 //
 // Single file (one arg)  -> lower + generate     (byte-equal with stage1 single-file).
 // Multiple files (N args) -> lower_all + generate_all: the args are the entry's
@@ -16,6 +14,10 @@ module compile_main version "0.1.0";
 
 import "rustbe.intent";
 
+import "jsbe.intent";
+
+import "wasmbe.intent";
+
 import "lower.intent";
 
 import "ir.intent";
@@ -26,48 +28,38 @@ import "../shared/ast.intent";
 
 entry function main() returns Int {
     let argv: Array<String> = args();
-    if len(argv) < 2 {
-        print("usage: intent-compile [--multi] <file.intent> [<dep.intent> ... <entry.intent>]");
-        return 1;
-    }
+    let usage: String = "usage: intent-compile [--js|--wasm|--wasi] [--strip-contracts] [--multi] <file.intent> [<dep.intent> ... <entry.intent>]";
     // A leading `--multi` (set by the Go harness when the entry IsMultiFile — has imports
     // OR is a package member) forces the multi-file path even for a single-module closure,
     // matching stage1's EmitProjectToTarget (the "(multi-file)" header + omitted intents).
     let mutable start: Int = 1;
     let mutable force_multi: Bool = false;
-    if argv[1] == "--multi" {
+    let mutable target: String = "rust";
+    let mutable strip: Bool = false;
+    if start < len(argv) {
+        let option: String = argv[start];
+        if option == "--js" or option == "--wasm" or option == "--wasi" {
+            target = option[2..len(option)];
+            start = start + 1;
+        }
+    }
+    if start < len(argv) and argv[start] == "--strip-contracts" {
+        strip = true;
+        start = start + 1;
+    }
+    if start < len(argv) and argv[start] == "--multi" {
         force_multi = true;
-        start = 2;
+        start = start + 1;
     }
     if len(argv) - start < 1 {
-        print("usage: intent-compile [--multi] <file.intent> [<dep.intent> ... <entry.intent>]");
+        print(usage);
         return 1;
     }
-    if len(argv) - start == 1 and not force_multi {
-        // Single-file path — byte-identical to the pre-multi-file behaviour.
-        let entry_path: String = argv[start];
-        let r: Result<String, String> = read_file(entry_path);
-        if r.is_err() {
-            print("error: cannot read file: " + entry_path);
-            return 1;
-        }
-        let src: String = match r {
-            Ok(s) => s,
-            Err(_) => "",
-        };
-        let prog: Program = shared_parser.parse(src);
-        if prog.error != "" {
-            print("parse error: " + prog.error);
-            return 1;
-        }
-        let m: IrModule = compiler_lower.lower(prog, entry_path);
-        let rust: String = compiler_rustbe.generate(m);
-        print(rust);
-        return 0;
-    }
-    // Multi-file path — argv[start..] are the import closure (deps first, entry last).
+    // argv[start..] is the import closure, with the entry last.
     let mutable paths: Array<String> = [];
     let mutable progs: Array<Program> = [];
+    let mutable extern_names: String = "";
+    let mutable async_names: String = "";
     let mutable i: Int = start;
     while i < len(argv) {
         let p: String = argv[i];
@@ -85,12 +77,78 @@ entry function main() returns Int {
             print("parse error: " + prog.error);
             return 1;
         }
+        if target != "rust" {
+            let mutable j: Int = 0;
+            while j < len(prog.externs) {
+                if extern_names != "" {
+                    extern_names = extern_names + " ";
+                }
+                extern_names = extern_names + prog.externs[j].func_name;
+                j = j + 1;
+            }
+        }
+        if target == "wasm" or target == "wasi" {
+            let mutable j: Int = 0;
+            while j < len(prog.functions) {
+                if prog.functions[j].is_async {
+                    if async_names != "" {
+                        async_names = async_names + " ";
+                    }
+                    async_names = async_names + prog.functions[j].name;
+                }
+                j = j + 1;
+            }
+        }
         paths.push(p);
         progs.push(prog);
         i = i + 1;
     }
+    if async_names != "" {
+        print("Error: async functions are not supported on the wasm target (found: [" + async_names + "]); use --target rust or --target js");
+        return 1;
+    }
+    if extern_names != "" {
+        let mutable target_name: String = "js";
+        if target != "js" {
+            target_name = "wasm";
+        }
+        print("Error: extern (Rust FFI) declarations are not supported on the " + target_name + " target (found: [" + extern_names + "]); use --target rust");
+        return 1;
+    }
+    if len(progs) == 1 and not force_multi {
+        let m: IrModule = compiler_lower.lower(progs[0], paths[0]);
+        if target == "js" {
+            print(compiler_jsbe.generate_js(m, strip));
+            return 0;
+        }
+        if target == "wasm" {
+            return emit_wasm([m]);
+        }
+        print(compiler_rustbe.generate(m, strip));
+        return 0;
+    }
     let prog_ir: IrProgram = compiler_lower.lower_all(progs, paths);
-    let rust: String = compiler_rustbe.generate_all(prog_ir);
+    if target == "js" {
+        print(compiler_jsbe.generate_js_all(prog_ir, strip));
+        return 0;
+    }
+    if target == "wasm" {
+        return emit_wasm(prog_ir.modules);
+    }
+    let rust: String = compiler_rustbe.generate_all(prog_ir, strip);
     print(rust);
+    return 0;
+}
+
+function emit_wasm(modules: Array<IrModule>) returns Int {
+    let emitted: Result<String, String> = compiler_wasmbe.generate_wasm(modules);
+    let output: String = match emitted {
+        Ok(artifact) => artifact,
+        Err(problem) => "Error: " + problem,
+    };
+    print(output);
+    if emitted.is_err() {
+        return 1;
+    }
     return 0;
 }

@@ -144,14 +144,12 @@ whole cross-package/generics surface byte-equal with stage1.
   mono entity (appended to the module's entities) or a mono function via `monomorphize_function`
   (appended after the module's regular functions, matching stage1's `monomorphizeFunction`
   pass); and the call site rewrites `identity<Int>(...)` to the global mangled name
-  `identity__Int(...)`. The single-file `generic_fn` diff-emit fixture (one generic function,
-  two instantiations) locks it byte-equal with stage1.
-  - *Latent stage1 caveat, unchanged:* stage1 emits monomorphizations in Go-map iteration
-    order, so a module with **two or more distinct** generic entities/functions has a
-    non-deterministic emit order run-to-run. No corpus program hits this (each uses a single
-    generic construct); the `generic_fn` fixture stays deterministic by using one function.
-    Sorting mono emissions by mangled name in both stages would remove the hazard — a separate
-    follow-up, since it changes stage1's output ordering and needs re-gating.
+  `identity__Int(...)`. The single-file `generic_fn` diff-emit fixture checks byte equality
+  with stage1.
+- **Deterministic specialization order.** Both lowerers append specializations to the
+  ordinary declarations in lexicographic order of their full mangled names. Modules keep
+  their dependency order. The `generic_fn` and `multimod_generic` fixtures exercise multiple
+  declarations and type arguments in the same module.
 
 ## Consequences
 

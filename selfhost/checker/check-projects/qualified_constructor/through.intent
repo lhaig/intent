@@ -1,0 +1,8 @@
+module through version "1.0.0";
+
+import "library_path.intent";
+
+public function forward() returns Int {
+    published.Missing();
+    return 0;
+}

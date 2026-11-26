@@ -329,7 +329,11 @@ public function mangle_ir_type(t: IrType, type_names: Array<String>, type_prefix
         margs.push(mangle_ir_type(t.type_args[i], type_names, type_prefixes));
         i = i + 1;
     }
-    return IrType(mangle_type_name(t.name, type_names, type_prefixes), margs, t.fn_param_count);
+    let mutable emitted: IrType = IrType(mangle_type_name(t.name, type_names, type_prefixes), margs, t.fn_param_count);
+    if emitted.name != t.name {
+        emitted.source_name = t.name;
+    }
+    return emitted;
 }
 
 // lower_scope_define — a NEW scope with `name: ty` appended (copies names/types,
@@ -529,6 +533,29 @@ function lower_scope_type_of(s: LowerScope, name: String) returns IrType {
 // `Stack__String` with T substituted throughout. Type refs and constructor calls to
 // `Stack<Int>` mangle to the concrete name (map_type / the ex_call ctor path).
 // =============================================================================
+// Sort concrete declarations by their complete mangled names, as stage1 does.
+function sort_instantiations(instances: Array<IrType>) returns Array<IrType> {
+    let mutable sorted: Array<IrType> = compiler_ir.empty_ir_type_array();
+    let mutable names: Array<String> = shared_ast.empty_string_array();
+    let mutable i: Int = 0;
+    while i < len(instances) {
+        let item: IrType = instances[i];
+        let name: String = compiler_ir.ir_mangle_generic_name(item.name, item.type_args);
+        let mutable j: Int = len(sorted);
+        sorted.push(item);
+        names.push(name);
+        while j > 0 and name < names[j - 1] {
+            sorted[j] = sorted[j - 1];
+            names[j] = names[j - 1];
+            j = j - 1;
+        }
+        sorted[j] = item;
+        names[j] = name;
+        i = i + 1;
+    }
+    return sorted;
+}
+
 // entity_is_generic — is `name` a declared entity with type parameters?
 function entity_is_generic(entities: Array<EntityDecl>, name: String) returns Bool {
     let mutable i: Int = 0;
@@ -953,9 +980,10 @@ public function lower_module(prog: Program, path: String, is_entry: Bool, module
     // FUNCTION (-> a mono function appended to fns, after the module's regular functions,
     // matching stage1's monomorphizeFunction pass). The decls are looked up in the GLOBAL
     // registries so the entry module can monomorphize a generic defined in a dependency.
+    let monos: Array<IrType> = sort_instantiations(emit_monos);
     let mutable insi: Int = 0;
-    while insi < len(emit_monos) {
-        let inst: IrType = emit_monos[insi];
+    while insi < len(monos) {
+        let inst: IrType = monos[insi];
         let decl: EntityDecl = find_entity_decl(all_entities, inst.name);
         if decl.name != "" {
             ents.push(monomorphize_entity(decl, inst.type_args, all_enums, all_entities));
@@ -1475,14 +1503,19 @@ public function lower_contracts(preds: Array<Expr>, raws: Array<String>, scope: 
     return out;
 }
 
-// lower_test — mirrors lowerTest. The AST already stores annotations as their
-// canonical strings, which is exactly the IrTest.annotations shape.
+// lower_test — mirrors lowerTest and preserves canonical annotation text in the IR.
 public function lower_test(t: TestDecl, enums: Array<EnumDecl>, entities: Array<EntityDecl>, ctx: LowerCtx) returns IrTest {
     // A test has no params; its body opens a fresh scope (seeded with the enum +
     // entity registries + the module ctx, so same-module calls in the test body carry
     // the module prefix and cross-module type refs mangle).
     let body: Array<IrStmt> = lower_block(t.body, lower_scope_apply_ctx(lower_scope_empty(enums, entities), ctx));
-    return IrTest(t.name, t.is_async, t.annotations, body);
+    let mutable annotations: Array<String> = [];
+    let mutable i: Int = 0;
+    while i < len(t.annotations) {
+        annotations.push(t.annotations[i].source());
+        i = i + 1;
+    }
+    return IrTest(t.name, t.is_async, annotations, body);
 }
 
 // lower_block — mirrors lowerBlock: lower each statement in order, threading the
@@ -1510,6 +1543,16 @@ public function lower_block(b: Block, scope: LowerScope) returns Array<IrStmt> {
     return stmts;
 }
 
+// An empty literal in a Map assignment creates a map rather than an array.
+function lower_empty_map(expr: IrExpr, expected: IrType) returns IrExpr {
+    if expected.name == "Map" and expr.kind == compiler_ir.irex_array() and len(expr.children) == 0 {
+        let mutable map_literal: IrExpr = expr;
+        map_literal.expr_type = compiler_ir.ir_type_named("Map");
+        return map_literal;
+    }
+    return expr;
+}
+
 // lower_stmt — mirrors lowerStmt for the supported subset (return, expr-stmt,
 // let-binding). A bare `return;` is st_return whose AST expr is ex_void; it
 // lowers to an irst_return carrying the ir_void_expr placeholder (the IR has no
@@ -1533,6 +1576,7 @@ public function lower_stmt(s: Stmt, scope: LowerScope) returns IrStmt {
             if inner.name == "=" {
                 let mutable asg: IrStmt = IrStmt(compiler_ir.irst_assign(), lower_expr(inner.children[1], scope));
                 asg.target = lower_expr(inner.children[0], scope);
+                asg.expr = lower_empty_map(asg.expr, asg.target.expr_type);
                 return asg;
             }
         }
@@ -1548,16 +1592,7 @@ public function lower_stmt(s: Stmt, scope: LowerScope) returns IrStmt {
         // for the emitted `let x: TYPE` annotation (`let p: TypesPoint`).
         ls.let_type = compiler_ir.ir_parse_type(s.type_name);
         ls.let_type_emit = mangle_ir_type(compiler_ir.ir_parse_type(s.type_name), scope.type_names, scope.type_prefixes);
-        // An empty array literal assigned to a Map-typed let is a HashMap literal:
-        // stamp the value's type Map so the backend emits `HashMap::new()` (mirrors
-        // stage1's ArrayLit-with-Map-Type -> HashMap::new()).
-        if ls.let_type.name == "Map" {
-            if ls.expr.kind == compiler_ir.irex_array() {
-                if len(ls.expr.children) == 0 {
-                    ls.expr.expr_type = compiler_ir.ir_type_named("Map");
-                }
-            }
-        }
+        ls.expr = lower_empty_map(ls.expr, ls.let_type);
         return ls;
     }
     if s.kind == shared_ast.st_if() {
@@ -1699,7 +1734,9 @@ function lower_ir_is_string(e: IrExpr) returns Bool {
 // the diff-emit corpus (grown per slice).
 public function lower_expr(e: Expr, scope: LowerScope) returns IrExpr {
     if e.kind == shared_ast.ex_int() {
-        return compiler_ir.ir_int_lit(e.int_value);
+        let mutable literal: IrExpr = compiler_ir.ir_int_lit(e.int_value);
+        literal.str_value = shared_ast.canonical_integer(e.str_value, e.int_value);
+        return literal;
     }
     if e.kind == shared_ast.ex_float() {
         // The AST keeps the raw float lexeme in str_value (the formatter round-trips
@@ -2144,6 +2181,9 @@ public function lower_expr(e: Expr, scope: LowerScope) returns IrExpr {
         // module / single-file, so this is byte-unchanged there.
         let mutable fname: String = callee.name;
         let mutable rty: IrType = compiler_ir.ir_type_named("");
+        if callee.name == "char_from_codepoint" {
+            rty = compiler_ir.ir_parse_type("Result<Char, String>");
+        }
         if kind == compiler_ir.callkind_function() {
             // An extern (FFI) call emits its Rust path directly, unprefixed.
             let ext_path: String = lookup_extern_path(scope.extern_names, scope.extern_paths, callee.name);
@@ -2178,6 +2218,10 @@ public function lower_expr(e: Expr, scope: LowerScope) returns IrExpr {
         }
         let mutable call: IrExpr = IrExpr(compiler_ir.irex_call(), 0, "", false, fname, args, rty);
         call.call_kind = kind;
+        if callee.name == "assert_eq" and len(args) > 0 {
+            let actual: IrExpr = args[0];
+            call.entity_equality = actual.call_kind == compiler_ir.callkind_constructor() or is_known_entity(scope.entities, actual.expr_type.name);
+        }
         return call;
     }
     return compiler_ir.ir_void_expr();

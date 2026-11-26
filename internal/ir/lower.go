@@ -1,7 +1,9 @@
 package ir
 
 import (
+	"cmp"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -61,71 +63,7 @@ func Lower(prog *ast.Program, result *checker.CheckResult) *Module {
 		IsEntry: true,
 	}
 
-	// First pass: collect generic declarations, lower non-generic ones
-	for _, e := range prog.Entities {
-		if len(e.TypeParams) > 0 {
-			l.genericEntityDecls[e.Name] = e
-		} else {
-			mod.Entities = append(mod.Entities, l.lowerEntity(e))
-		}
-	}
-	for _, f := range prog.Functions {
-		if len(f.TypeParams) > 0 {
-			l.genericFuncDecls[f.Name] = f
-		} else {
-			mod.Functions = append(mod.Functions, l.lowerFunction(f))
-		}
-	}
-	for _, ext := range prog.ExternFunctions {
-		mod.ExternFunctions = append(mod.ExternFunctions, l.lowerExternFunction(ext))
-	}
-	for _, e := range prog.Enums {
-		mod.Enums = append(mod.Enums, l.lowerEnum(e))
-	}
-	for _, t := range prog.Traits {
-		mod.Traits = append(mod.Traits, l.lowerTrait(t))
-	}
-	for _, ib := range prog.ImplBlocks {
-		mod.ImplBlocks = append(mod.ImplBlocks, l.lowerImplBlock(ib))
-	}
-	for _, i := range prog.Intents {
-		mod.Intents = append(mod.Intents, l.lowerIntent(i))
-	}
-	for _, t := range prog.Tests {
-		mod.Tests = append(mod.Tests, l.lowerTest(t))
-	}
-
-	// Second pass: scan for instantiations and collect them
-	l.collectInstantiations(prog)
-
-	// Third pass: monomorphize generic entities and functions
-	for entityName, typeArgsList := range l.instantiations {
-		decl := l.genericEntityDecls[entityName]
-		if decl == nil {
-			continue
-		}
-		for _, typeArgs := range typeArgsList {
-			monoEntity := l.monomorphizeEntity(decl, typeArgs)
-			if monoEntity != nil {
-				mod.Entities = append(mod.Entities, monoEntity)
-			}
-		}
-	}
-	for funcName, typeArgsList := range l.funcInstantiations {
-		decl := l.genericFuncDecls[funcName]
-		if decl == nil {
-			continue
-		}
-		for _, typeArgs := range typeArgsList {
-			monoFunc := l.monomorphizeFunction(decl, typeArgs)
-			if monoFunc != nil {
-				mod.Functions = append(mod.Functions, monoFunc)
-			}
-		}
-	}
-
-	// Fourth pass: rewrite call expressions to use monomorphized names
-	l.rewriteMonomorphizedCalls(mod)
+	l.lowerModule(prog, mod)
 
 	return mod
 }
@@ -188,66 +126,7 @@ func LowerAll(registry map[string]*ast.Program, sortedPaths []string, result *ch
 			Path:        filePath,
 		}
 
-		for _, e := range p.Entities {
-			if len(e.TypeParams) > 0 {
-				l.genericEntityDecls[e.Name] = e
-			} else {
-				mod.Entities = append(mod.Entities, l.lowerEntity(e))
-			}
-		}
-		for _, f := range p.Functions {
-			if len(f.TypeParams) > 0 {
-				l.genericFuncDecls[f.Name] = f
-			} else {
-				mod.Functions = append(mod.Functions, l.lowerFunction(f))
-			}
-		}
-		for _, ext := range p.ExternFunctions {
-			mod.ExternFunctions = append(mod.ExternFunctions, l.lowerExternFunction(ext))
-		}
-		for _, e := range p.Enums {
-			mod.Enums = append(mod.Enums, l.lowerEnum(e))
-		}
-		for _, t := range p.Traits {
-			mod.Traits = append(mod.Traits, l.lowerTrait(t))
-		}
-		for _, ib := range p.ImplBlocks {
-			mod.ImplBlocks = append(mod.ImplBlocks, l.lowerImplBlock(ib))
-		}
-		for _, i := range p.Intents {
-			mod.Intents = append(mod.Intents, l.lowerIntent(i))
-		}
-		for _, t := range p.Tests {
-			mod.Tests = append(mod.Tests, l.lowerTest(t))
-		}
-
-		// Collect instantiations and monomorphize for this module
-		l.collectInstantiations(p)
-		for entityName, typeArgsList := range l.instantiations {
-			decl := l.genericEntityDecls[entityName]
-			if decl == nil {
-				continue
-			}
-			for _, typeArgs := range typeArgsList {
-				monoEntity := l.monomorphizeEntity(decl, typeArgs)
-				if monoEntity != nil {
-					mod.Entities = append(mod.Entities, monoEntity)
-				}
-			}
-		}
-		for funcName, typeArgsList := range l.funcInstantiations {
-			decl := l.genericFuncDecls[funcName]
-			if decl == nil {
-				continue
-			}
-			for _, typeArgs := range typeArgsList {
-				monoFunc := l.monomorphizeFunction(decl, typeArgs)
-				if monoFunc != nil {
-					mod.Functions = append(mod.Functions, monoFunc)
-				}
-			}
-		}
-		l.rewriteMonomorphizedCalls(mod)
+		l.lowerModule(p, mod)
 
 		prog.Modules = append(prog.Modules, mod)
 	}
@@ -256,6 +135,51 @@ func LowerAll(registry map[string]*ast.Program, sortedPaths []string, result *ch
 }
 
 // --- Top-level lowering ---
+
+func (l *lowerer) lowerModule(prog *ast.Program, mod *Module) {
+	// First pass: collect generic declarations, lower non-generic ones
+	for _, e := range prog.Entities {
+		if len(e.TypeParams) > 0 {
+			l.genericEntityDecls[e.Name] = e
+		} else {
+			mod.Entities = append(mod.Entities, l.lowerEntity(e))
+		}
+	}
+	for _, f := range prog.Functions {
+		if len(f.TypeParams) > 0 {
+			l.genericFuncDecls[f.Name] = f
+		} else {
+			mod.Functions = append(mod.Functions, l.lowerFunction(f))
+		}
+	}
+	for _, ext := range prog.ExternFunctions {
+		mod.ExternFunctions = append(mod.ExternFunctions, l.lowerExternFunction(ext))
+	}
+	for _, e := range prog.Enums {
+		mod.Enums = append(mod.Enums, l.lowerEnum(e))
+	}
+	for _, t := range prog.Traits {
+		mod.Traits = append(mod.Traits, l.lowerTrait(t))
+	}
+	for _, ib := range prog.ImplBlocks {
+		mod.ImplBlocks = append(mod.ImplBlocks, l.lowerImplBlock(ib))
+	}
+	for _, i := range prog.Intents {
+		mod.Intents = append(mod.Intents, l.lowerIntent(i))
+	}
+	for _, t := range prog.Tests {
+		mod.Tests = append(mod.Tests, l.lowerTest(t))
+	}
+
+	// Second pass: scan for instantiations and collect them
+	l.collectInstantiations(prog)
+
+	// Third pass: monomorphize generic entities and functions
+	l.appendSpecializations(mod)
+
+	// Fourth pass: rewrite call expressions to use monomorphized names
+	l.rewriteMonomorphizedCalls(mod)
+}
 
 func (l *lowerer) lowerFunction(f *ast.FunctionDecl) *Function {
 	fn := &Function{
@@ -1234,6 +1158,47 @@ func typeParamSet(params []*ast.TypeParam) map[string]bool {
 
 // --- Monomorphization ---
 
+type specialization struct {
+	baseName string
+	name     string
+	args     []*checker.Type
+}
+
+func sortedSpecializations(instances map[string][][]*checker.Type) []specialization {
+	var sorted []specialization
+	for baseName, argsList := range instances {
+		for _, args := range argsList {
+			sorted = append(sorted, specialization{baseName, MangleGenericName(baseName, args), args})
+		}
+	}
+	slices.SortFunc(sorted, func(a, b specialization) int {
+		if order := cmp.Compare(a.name, b.name); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.baseName, b.baseName)
+	})
+	return sorted
+}
+
+// appendSpecializations keeps source declarations in order and appends concrete
+// entities and functions in mangled-name order, as the self-hosted lowerer does.
+func (l *lowerer) appendSpecializations(mod *Module) {
+	for _, instance := range sortedSpecializations(l.instantiations) {
+		if decl := l.genericEntityDecls[instance.baseName]; decl != nil {
+			if entity := l.monomorphizeEntity(decl, instance.args); entity != nil {
+				mod.Entities = append(mod.Entities, entity)
+			}
+		}
+	}
+	for _, instance := range sortedSpecializations(l.funcInstantiations) {
+		if decl := l.genericFuncDecls[instance.baseName]; decl != nil {
+			if function := l.monomorphizeFunction(decl, instance.args); function != nil {
+				mod.Functions = append(mod.Functions, function)
+			}
+		}
+	}
+}
+
 // MangleGenericName creates a monomorphized name, e.g., Stack + [Int] -> Stack__Int
 func MangleGenericName(baseName string, typeArgs []*checker.Type) string {
 	if len(typeArgs) == 0 {
@@ -1455,8 +1420,9 @@ func (l *lowerer) monomorphizeEntity(decl *ast.EntityDecl, typeArgs []*checker.T
 	mangledName := MangleGenericName(decl.Name, typeArgs)
 
 	ent := &Entity{
-		Name:     mangledName,
-		IsPublic: decl.IsPublic,
+		Name:             mangledName,
+		IsSpecialization: true,
+		IsPublic:         decl.IsPublic,
 	}
 
 	for _, f := range decl.Fields {
@@ -1556,11 +1522,12 @@ func (l *lowerer) monomorphizeFunction(decl *ast.FunctionDecl, typeArgs []*check
 	mangledName := MangleGenericName(decl.Name, typeArgs)
 
 	fn := &Function{
-		Name:       mangledName,
-		IsEntry:    decl.IsEntry,
-		IsPublic:   decl.IsPublic,
-		IsAsync:    decl.IsAsync,
-		ReturnType: checker.SubstituteType(l.resolveTypeRefWithParams(decl.ReturnType, tps), substMap),
+		Name:             mangledName,
+		IsSpecialization: true,
+		IsEntry:          decl.IsEntry,
+		IsPublic:         decl.IsPublic,
+		IsAsync:          decl.IsAsync,
+		ReturnType:       checker.SubstituteType(l.resolveTypeRefWithParams(decl.ReturnType, tps), substMap),
 	}
 
 	for _, p := range decl.Params {

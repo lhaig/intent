@@ -1,0 +1,7 @@
+module ck_target_specific_invalid version "1.0.0";
+
+@target_specific("wasm", "unknown")
+@target_specific("wasm")
+test "duplicate annotation" {
+    assert(true);
+}

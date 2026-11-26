@@ -3,10 +3,9 @@
 // The stage2 checker as an invokable CLI tool. Reads one or more file paths from
 // args() (ADR 0045): argv[1] is the entry module (its path is used for
 // diagnostic output), and argv[2..] are its transitive import closure (in
-// dependency order), which the Go harness discovers via the module registry for
-// multi-file programs. Each is read + parsed; their top-level declarations are
-// merged into one Program (Phase 54) so cross-module types resolve, then the
-// merged Program is checked. Output matches stage1 `intentc check` exactly.
+// dependency order). The Go harness supplies an import-binding table after
+// `--imports`. The checker merges declarations for unqualified type resolution
+// and uses the imports and original source module for qualified calls.
 //
 // Single-file programs (argv has exactly one path) bypass the merge entirely, so
 // their behaviour is byte-identical to before Phase 54.
@@ -133,7 +132,7 @@ function merge_programs(progs: Array<Program>) returns Program {
 // exit 1 (warnings ride along in the block). Otherwise each warning as
 // `path:line:col: warning: msg` then "No errors found.", exit 0. Clean -> just
 // "No errors found.", exit 0. Mirrors cmd/intentc/main.go:335-354.
-function emit_result(diags: Array<CheckDiag>, entry_path: String) returns Int {
+function emit_result(diags: Array<CheckDiag>, paths: Array<String>) returns Int {
     let mutable has_error: Bool = false;
     let mutable ei: Int = 0;
     while ei < len(diags) {
@@ -143,17 +142,62 @@ function emit_result(diags: Array<CheckDiag>, entry_path: String) returns Int {
         ei = ei + 1;
     }
     if has_error {
-        print(checker.format_diags(diags, entry_path));
+        print(checker.format_diags_with_paths(diags, paths));
         return 1;
     }
     let mutable wi: Int = 0;
     while wi < len(diags) {
         let d: CheckDiag = diags[wi];
-        print(entry_path + ":" + d.line.to_string() + ":" + d.column.to_string() + ": warning: " + d.message);
+        print(paths[0] + ":" + d.line.to_string() + ":" + d.column.to_string() + ": warning: " + d.message);
         wi = wi + 1;
     }
     print("No errors found.");
     return 0;
+}
+
+function qualified_import(source_module: Int, qualifier: String, exported: Program) returns QualifiedImport {
+    let mutable funcs: Array<String> = [];
+    let mutable entities: Array<String> = [];
+    let mutable missing: Array<String> = [];
+    let mutable i: Int = 0;
+    while i < len(exported.functions) {
+        let f: FunctionDecl = exported.functions[i];
+        if f.is_public {
+            funcs.push(f.name);
+        }
+        i = i + 1;
+    }
+    let mutable j: Int = 0;
+    while j < len(exported.entities) {
+        let e: EntityDecl = exported.entities[j];
+        if e.is_public {
+            entities.push(e.name);
+            if not e.has_constructor {
+                missing.push(e.name);
+            }
+        }
+        j = j + 1;
+    }
+    return QualifiedImport(source_module, qualifier, funcs, entities, missing);
+}
+
+// Go's project checker emits errors in dependency order with the entry last.
+function project_errors(diags: Array<CheckDiag>, file_count: Int) returns Array<CheckDiag> {
+    let mutable errors: Array<CheckDiag> = [];
+    let mutable order: Int = 1;
+    while order <= file_count {
+        let source_module: Int = order % file_count;
+        let mutable di: Int = 0;
+        while di < len(diags) {
+            let d: CheckDiag = diags[di];
+            if d.severity == 0 and d.source_module == source_module {
+                errors.push(d);
+            }
+            di = di + 1;
+        }
+        order = order + 1;
+    }
+    return errors;
 }
 
 entry function main() returns Int {
@@ -162,12 +206,12 @@ entry function main() returns Int {
         print("usage: intent-check <file.intent> [<module.intent> ...]");
         return 1;
     }
-    let entry_path: String = argv[1];
     // Read + parse every path (entry first, then closure modules from the
     // harness). A read or parse failure on any of them is fatal, as in stage1.
     let mutable progs: Array<Program> = [];
+    let mutable paths: Array<String> = [];
     let mutable ai: Int = 1;
-    while ai < len(argv) {
+    while ai < len(argv) and argv[ai] != "--imports" {
         let p: String = argv[ai];
         let r: Result<String, String> = read_file(p);
         if r.is_err() {
@@ -178,28 +222,52 @@ entry function main() returns Int {
             Ok(s) => s,
             Err(_) => "",
         };
-        let prog: Program = shared_parser.parse(src);
+        let prog: Program = shared_parser.parse_project_source(src, len(paths));
         if prog.error != "" {
             print("parse error: " + prog.error);
             return 1;
         }
         progs.push(prog);
+        paths.push(p);
         ai = ai + 1;
     }
     // Single-file: check the lone module exactly as before (byte-identical).
+    if len(progs) == 0 {
+        print("error: a source file is required");
+        return 1;
+    }
     if len(progs) == 1 {
         let sdiags: Array<CheckDiag> = checker.check_program(progs[0]);
-        return emit_result(sdiags, entry_path);
+        return emit_result(sdiags, paths);
     }
     // Multi-file: merge declarations and seed the imported module names so
     // cross-module call qualifiers (shared_lexer.foo()) resolve.
-    let merged: Program = merge_programs(progs);
+    let mutable merged: Program = merge_programs(progs);
     let mutable mod_names: Array<String> = [];
     let mutable mi: Int = 0;
     while mi < len(progs) {
         mod_names.push(progs[mi].module_decl.name);
         mi = mi + 1;
     }
+    // Each Go loader binding supplies source index, qualifier, and target index.
+    // The Intent checker derives public symbols from the parsed target module.
+    ai = ai + 1;
+    while ai < len(argv) {
+        if ai + 2 >= len(argv) {
+            print("error: incomplete import binding");
+            return 1;
+        }
+        let source_module: Int = shared_ast.parse_int(argv[ai]);
+        let alias: String = argv[ai + 1];
+        let exported: Int = shared_ast.parse_int(argv[ai + 2]);
+        if source_module.to_string() != argv[ai] or exported.to_string() != argv[ai + 2] or source_module < 0 or source_module >= len(progs) or exported < 0 or exported >= len(progs) {
+            print("error: import binding references an unknown module");
+            return 1;
+        }
+        merged.qualified_imports.push(qualified_import(source_module, alias, progs[exported]));
+        mod_names.push(alias);
+        ai = ai + 3;
+    }
     let diags: Array<CheckDiag> = checker.check_program_seeded(merged, mod_names);
-    return emit_result(diags, entry_path);
+    return emit_result(project_errors(diags, len(paths)), paths);
 }

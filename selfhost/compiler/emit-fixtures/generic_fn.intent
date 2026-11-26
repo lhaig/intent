@@ -4,10 +4,15 @@ function identity<T>(x: T) returns T {
     return x;
 }
 
+function echo<T>(x: T) returns T {
+    return x;
+}
+
 entry function main() returns Int {
-    let a: Int = identity<Int>(5);
     let s: String = identity<String>("hi");
+    let a: Int = identity<Int>(5);
     print(a);
     print(s);
+    print(echo<Int>(9));
     return 0;
 }

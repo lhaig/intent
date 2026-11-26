@@ -1,0 +1,819 @@
+module compiler_jsbe version "0.1.0";
+
+import "ir.intent";
+import "lower.intent";
+import "rustbe.intent";
+
+function js_open() returns String {
+    return '{'.to_string();
+}
+
+function js_close() returns String {
+    return '}'.to_string();
+}
+
+function js_indent(level: Int) returns String {
+    let mutable text: String = "";
+    let mutable i: Int = 0;
+    while i < level {
+        text = text + "  ";
+        i = i + 1;
+    }
+    return text;
+}
+
+function js_join(parts: Array<String>) returns String {
+    let mutable text: String = "";
+    let mutable i: Int = 0;
+    while i < len(parts) {
+        if i > 0 {
+            text = text + ", ";
+        }
+        text = text + parts[i];
+        i = i + 1;
+    }
+    return text;
+}
+
+function js_boolean(value: Bool) returns String {
+    if value {
+        return "true";
+    }
+    return "false";
+}
+
+function js_params(params: Array<IrParam>) returns String {
+    let mutable names: Array<String> = [];
+    let mutable i: Int = 0;
+    while i < len(params) {
+        names.push(params[i].name);
+        i = i + 1;
+    }
+    return js_join(names);
+}
+
+function js_type(ty: IrType) returns String {
+    if ty.name == "Int" or ty.name == "Float" {
+        return "number";
+    }
+    if ty.name == "String" {
+        return "string";
+    }
+    if ty.name == "Bool" {
+        return "boolean";
+    }
+    if ty.name == "Void" or ty.name == "" {
+        return "void";
+    }
+    if ty.name == "Fn" {
+        return "Function";
+    }
+    if ty.name == "Array" or ty.name == "Option" or ty.name == "Map" or ty.name == "Result" {
+        let count: Int = len(ty.type_args);
+        if count == 0 {
+            if ty.name == "Map" or ty.name == "Result" {
+                return ty.name + "<any, any>";
+            }
+            return ty.name + "<any>";
+        }
+        let mutable mapped: Array<String> = [];
+        let mutable i: Int = 0;
+        while i < count {
+            mapped.push(js_type(ty.type_args[i]));
+            i = i + 1;
+        }
+        return ty.name + "<" + js_join(mapped) + ">";
+    }
+    if ty.source_name != "" {
+        return ty.source_name;
+    }
+    return ty.name;
+}
+
+function js_default(ty: IrType) returns String {
+    if ty.name == "Int" or ty.name == "Float" {
+        return "0";
+    }
+    if ty.name == "String" {
+        return "\"\"";
+    }
+    if ty.name == "Bool" {
+        return "false";
+    }
+    if ty.name == "Array" {
+        return "[]";
+    }
+    if ty.name == "Map" {
+        return "new Map()";
+    }
+    return "null";
+}
+
+function js_expression_list(expressions: Array<IrExpr>, start: Int) returns Array<String> {
+    let mutable parts: Array<String> = [];
+    let mutable i: Int = start;
+    while i < len(expressions) {
+        parts.push(js_expression(expressions[i]));
+        i = i + 1;
+    }
+    return parts;
+}
+
+function js_operator(op: String) returns String {
+    if op == "==" {
+        return "===";
+    }
+    if op == "!=" {
+        return "!==";
+    }
+    if op == "and" {
+        return "&&";
+    }
+    if op == "or" {
+        return "||";
+    }
+    return op;
+}
+
+function js_expression(e: IrExpr) returns String {
+    let k: Int = e.kind;
+    if k == compiler_ir.irex_string() or k == compiler_ir.irex_float() {
+        return e.str_value;
+    }
+    if k == compiler_ir.irex_int() and e.str_value != "" {
+        return e.str_value;
+    }
+    if k == compiler_ir.irex_int() or k == compiler_ir.irex_char() {
+        return e.int_value.to_string();
+    }
+    if k == compiler_ir.irex_bool() {
+        return js_boolean(e.bool_value);
+    }
+    if k == compiler_ir.irex_var() {
+        if e.name == "self" or e.name == "__self" {
+            return "this";
+        }
+        if e.name == "None" {
+            return js_open() + " _tag: \"None\" " + js_close();
+        }
+        return e.name;
+    }
+    if k == compiler_ir.irex_call() {
+        return js_call(e);
+    }
+    if k == compiler_ir.irex_method() {
+        return js_method_call(e);
+    }
+    if k == compiler_ir.irex_field() {
+        return js_expression(e.children[0]) + "." + e.name;
+    }
+    if k == compiler_ir.irex_binary() or k == compiler_ir.irex_string_concat() {
+        let left: String = js_expression(e.children[0]);
+        let right: String = js_expression(e.children[1]);
+        if k == compiler_ir.irex_string_concat() {
+            return "(" + left + " + " + right + ")";
+        }
+        if e.name == "implies" {
+            return "(!" + left + " || " + right + ")";
+        }
+        if e.name == "/" and (e.expr_type.name == "Int" or e.children[0].expr_type.name == "Int" or e.children[1].expr_type.name == "Int") {
+            return "((__a, __b) => " + js_open() + " if (__b === 0) throw new Error(\"integer division by zero\"); return Math.trunc(__a / __b) || 0; " + js_close() + ")(" + left + ", " + right + ")";
+        }
+        return "(" + left + " " + js_operator(e.name) + " " + right + ")";
+    }
+    if k == compiler_ir.irex_unary() {
+        if e.name == "not" {
+            return "!" + js_expression(e.children[0]);
+        }
+        return "-" + js_expression(e.children[0]);
+    }
+    if k == compiler_ir.irex_array() {
+        if len(e.children) == 0 and e.expr_type.name == "Map" {
+            return "new Map()";
+        }
+        return "[" + js_join(js_expression_list(e.children, 0)) + "]";
+    }
+    if k == compiler_ir.irex_index() {
+        let obj: String = js_expression(e.children[0]);
+        let ix: IrExpr = e.children[1];
+        if e.children[0].expr_type.name == "String" {
+            let chars: String = "__intent_codepoints(" + obj + ")";
+            if ix.kind == compiler_ir.irex_range() {
+                return chars + ".slice(" + js_expression(ix.children[0]) + ", " + js_expression(ix.children[1]) + ").join('')";
+            }
+            return chars + "[" + js_expression(ix) + "].codePointAt(0)";
+        }
+        return obj + "[" + js_expression(ix) + "]";
+    }
+    if k == compiler_ir.irex_range() {
+        return js_open() + " start: " + js_expression(e.children[0]) + ", end: " + js_expression(e.children[1]) + " " + js_close();
+    }
+    if k == compiler_ir.irex_lambda() {
+        return "(" + js_params(e.lambda_params) + ") => " + js_open() + " return " + js_expression(e.children[0]) + "; " + js_close();
+    }
+    if k == compiler_ir.irex_match() {
+        return js_match(e);
+    }
+    if k == compiler_ir.irex_forall() or k == compiler_ir.irex_exists() {
+        return js_quantifier(e);
+    }
+    if k == compiler_ir.irex_try() {
+        return js_expression(e.children[0]);
+    }
+    if k == compiler_ir.irex_await() {
+        return "await " + js_expression(e.children[0]);
+    }
+    if k == compiler_ir.irex_spawn() {
+        return "(async () => " + js_open() + " return " + js_expression(e.children[0]) + "; " + js_close() + ")()";
+    }
+    return "undefined";
+}
+
+function js_match(e: IrExpr) returns String {
+    let mutable out: String = "(() => " + js_open() + "\n  const __scrutinee = " + js_expression(e.children[0]) + ";\n";
+    let mutable i: Int = 0;
+    while i < len(e.match_arms) {
+        let arm: IrMatchArm = e.match_arms[i];
+        if arm.is_wildcard {
+            out = out + "  return " + js_expression(arm.body) + ";\n";
+        } else {
+            if i == 0 {
+                out = out + "  ";
+            } else {
+                out = out + "  else ";
+            }
+            out = out + "if (__scrutinee._tag === \"" + arm.variant + "\") " + js_open() + "\n";
+            let mutable j: Int = 0;
+            while j < len(arm.bindings) {
+                let binding: String = arm.bindings[j];
+                if j < len(arm.field_names) {
+                    out = out + "    const " + binding + " = __scrutinee." + arm.field_names[j] + ";\n";
+                } else if arm.is_builtin {
+                    out = out + "    const " + binding + " = __scrutinee.value;\n";
+                }
+                j = j + 1;
+            }
+            out = out + "    return " + js_expression(arm.body) + ";\n  " + js_close() + "\n";
+        }
+        i = i + 1;
+    }
+    return out + js_close() + ")()";
+}
+
+function js_quantifier(e: IrExpr) returns String {
+    let bounds: IrExpr = e.children[0];
+    let predicate: String = js_expression(e.children[1]);
+    let universal: Bool = e.kind == compiler_ir.irex_forall();
+    let mutable variable: String = "__existsFound";
+    let mutable condition: String = "(" + predicate + ")";
+    if universal {
+        variable = "__forallHolds";
+        condition = "(!(" + predicate + "))";
+    }
+    return "(() => " + js_open() + "\n  let " + variable + " = " + js_boolean(universal) + ";\n  for (let " + e.name + " = " + js_expression(bounds.children[0]) + "; " + e.name + " < " + js_expression(bounds.children[1]) + "; " + e.name + "++) " + js_open() + "\n    if " + condition + " " + js_open() + "\n      " + variable + " = " + js_boolean(not universal) + ";\n      break;\n    " + js_close() + "\n  " + js_close() + "\n  return " + variable + ";\n" + js_close() + ")()";
+}
+
+function js_method_call(e: IrExpr) returns String {
+    let recv: IrExpr = e.children[0];
+    let obj: String = js_expression(recv);
+    let ty: String = recv.expr_type.name;
+    let m: String = e.name;
+    if m == "is_ok" {
+        return "(" + obj + "._tag === \"Ok\")";
+    }
+    if m == "is_err" {
+        return "(" + obj + "._tag === \"Err\")";
+    }
+    if m == "is_some" {
+        return "(" + obj + "._tag === \"Some\")";
+    }
+    if m == "is_none" {
+        return "(" + obj + "._tag === \"None\")";
+    }
+    if m == "to_string" and len(e.children) == 1 {
+        if ty == "Char" {
+            return "String.fromCodePoint(" + obj + ")";
+        }
+        return "String(" + obj + ")";
+    }
+    if ty == "Char" {
+        if m == "to_codepoint" {
+            return "(" + obj + ")";
+        }
+        if m == "is_digit" {
+            return "((__c) => __c >= 48 && __c <= 57)(" + obj + ")";
+        }
+        if m == "is_alpha" {
+            return "((__c) => (__c >= 65 && __c <= 90) || (__c >= 97 && __c <= 122))(" + obj + ")";
+        }
+        if m == "is_alphanumeric" {
+            return "((__c) => (__c >= 48 && __c <= 57) || (__c >= 65 && __c <= 90) || (__c >= 97 && __c <= 122))(" + obj + ")";
+        }
+        if m == "is_whitespace" {
+            return "((__c) => __c === 32 || __c === 9 || __c === 10 || __c === 13)(" + obj + ")";
+        }
+        if m == "is_lowercase" {
+            return "((__c) => __c >= 97 && __c <= 122)(" + obj + ")";
+        }
+        if m == "is_uppercase" {
+            return "((__c) => __c >= 65 && __c <= 90)(" + obj + ")";
+        }
+    }
+    let parts: Array<String> = js_expression_list(e.children, 1);
+    if ty == "String" {
+        if m == "len" {
+            return "__intent_codepoints(" + obj + ").length";
+        }
+        if m == "to_lowercase" {
+            return obj + ".toLowerCase()";
+        }
+        if m == "starts_with" {
+            return obj + ".startsWith(" + js_join(parts) + ")";
+        }
+        if m == "contains" {
+            return obj + ".includes(" + js_join(parts) + ")";
+        }
+    }
+    if ty == "Map" {
+        if m == "get" and len(parts) == 2 {
+            return "(" + obj + ".has(" + parts[0] + ") ? " + obj + ".get(" + parts[0] + ") : " + parts[1] + ")";
+        }
+        if m == "contains" {
+            return obj + ".has(" + js_join(parts) + ")";
+        }
+        if m == "keys" {
+            return "Array.from(" + obj + ".keys())";
+        }
+        if m == "remove" {
+            return obj + ".delete(" + js_join(parts) + ")";
+        }
+    }
+    return obj + "." + m + "(" + js_join(parts) + ")";
+}
+
+function js_call(e: IrExpr) returns String {
+    let a: Array<String> = js_expression_list(e.children, 0);
+    if e.call_kind == compiler_ir.callkind_constructor() {
+        return "new " + e.name + "(" + js_join(a) + ")";
+    }
+    if e.call_kind == compiler_ir.callkind_variant() {
+        return e.enum_name + "." + e.name + "(" + js_join(a) + ")";
+    }
+    let name: String = e.name;
+    if name == "print" {
+        return "console.log(" + js_join(a) + ")";
+    }
+    if name == "len" and len(a) == 1 {
+        let ty: String = e.children[0].expr_type.name;
+        if ty == "Map" {
+            return "(" + a[0] + ".size)";
+        }
+        if ty == "String" {
+            return "(__intent_codepoints(" + a[0] + ").length)";
+        }
+        return "(" + a[0] + ".length)";
+    }
+    if name == "args" {
+        return "process.argv.slice(1)";
+    }
+    if name == "char_from_codepoint" and len(a) == 1 {
+        return "((__cp) => (Number.isInteger(__cp) && __cp >= 0 && __cp <= 0x10FFFF && (__cp < 0xD800 || __cp > 0xDFFF)) ? " + js_open() + " _tag: \"Ok\", value: __cp " + js_close() + " : " + js_open() + " _tag: \"Err\", value: \"codepoint out of range or surrogate\" " + js_close() + ")(" + a[0] + ")";
+    }
+    if (name == "Ok" or name == "Err" or name == "Some") and len(a) == 1 {
+        return js_open() + " _tag: \"" + name + "\", value: " + a[0] + " " + js_close();
+    }
+    if name == "None" {
+        return js_open() + " _tag: \"None\" " + js_close();
+    }
+    if name == "read_file" and len(a) == 1 {
+        return "(() => " + js_open() + " try " + js_open() + " return " + js_open() + " _tag: \"Ok\", value: require(\"fs\").readFileSync(" + a[0] + ", \"utf-8\") " + js_close() + "; " + js_close() + " catch(e) " + js_open() + " return " + js_open() + " _tag: \"Err\", value: e.message " + js_close() + "; " + js_close() + " " + js_close() + ")()";
+    }
+    if name == "write_file" or name == "create_dir" {
+        let mutable action: String = "require(\"fs\").writeFileSync(" + js_join(a) + ")";
+        if name == "create_dir" {
+            action = "require(\"fs\").mkdirSync(" + a[0] + ", " + js_open() + " recursive: true " + js_close() + ")";
+        }
+        return "(() => " + js_open() + " try " + js_open() + " " + action + "; return " + js_open() + " _tag: \"Ok\", value: undefined " + js_close() + "; " + js_close() + " catch(e) " + js_open() + " return " + js_open() + " _tag: \"Err\", value: e.message " + js_close() + "; " + js_close() + " " + js_close() + ")()";
+    }
+    if name == "file_exists" {
+        return "require(\"fs\").existsSync(" + js_join(a) + ")";
+    }
+    if name == "env_get" and len(a) == 1 {
+        return "(process.env[" + a[0] + "] !== undefined ? " + js_open() + " _tag: \"Some\", value: process.env[" + a[0] + "] " + js_close() + " : " + js_open() + " _tag: \"None\" " + js_close() + ")";
+    }
+    if (name == "http_get" and len(a) == 2) or (name == "http_post" and len(a) == 3) {
+        return js_http_request(a);
+    }
+    if name == "json_get" and len(a) == 2 {
+        return "(() => " + js_open() + " try " + js_open() + " const val = JSON.parse(" + a[0] + ")[" + a[1] + "]; return val !== undefined ? " + js_open() + " _tag: \"Some\", value: String(val) " + js_close() + " : " + js_open() + " _tag: \"None\" " + js_close() + "; " + js_close() + " catch(e) " + js_open() + " return " + js_open() + " _tag: \"None\" " + js_close() + "; " + js_close() + " " + js_close() + ")()";
+    }
+    if name == "json_path" and len(a) == 2 {
+        return "(() => " + js_open() + " try " + js_open() + " const val = " + a[1] + ".split('.').reduce((o, k) => " + js_open() + " if (o === undefined || o === null) return undefined; const idx = Number(k); return Number.isInteger(idx) && Array.isArray(o) ? o[idx] : o[k]; " + js_close() + ", JSON.parse(" + a[0] + ")); return val !== undefined && val !== null ? " + js_open() + " _tag: \"Some\", value: String(val) " + js_close() + " : " + js_open() + " _tag: \"None\" " + js_close() + "; " + js_close() + " catch(e) " + js_open() + " return " + js_open() + " _tag: \"None\" " + js_close() + "; " + js_close() + " " + js_close() + ")()";
+    }
+    if name == "assert" and len(a) == 1 {
+        return "(() => " + js_open() + " if (!(" + a[0] + ")) throw new Error(\"assertion failed\"); " + js_close() + ")()";
+    }
+    if name == "assert_eq" and len(a) == 2 {
+        if e.entity_equality {
+            return "(() => " + js_open() + " if (!((" + a[0] + ").eq(" + a[1] + "))) throw new Error(\"assertion failed: entity equality\"); " + js_close() + ")()";
+        }
+        return "(() => " + js_open() + " const __a = " + a[0] + "; const __b = " + a[1] + "; const __ok = (typeof __a === \"object\" && __a !== null) ? JSON.stringify(__a) === JSON.stringify(__b) : __a === __b; if (!__ok) throw new Error(\"assertion failed: expected \" + JSON.stringify(__b) + \", got \" + JSON.stringify(__a)); " + js_close() + ")()";
+    }
+    if name == "assert_close" and len(a) == 3 {
+        return "(() => " + js_open() + " if (Math.abs((" + a[0] + ") - (" + a[1] + ")) > (" + a[2] + ")) throw new Error(\"assertion failed: floats not within epsilon\"); " + js_close() + ")()";
+    }
+    if name == "assert_panics" and len(a) == 1 {
+        return "(() => " + js_open() + " let __threw = false; try " + js_open() + " (" + a[0] + ")(); " + js_close() + " catch (e) " + js_open() + " __threw = true; " + js_close() + " if (!__threw) throw new Error(\"assertion failed: expected panic, none occurred\"); " + js_close() + ")()";
+    }
+    if name == "await_all" {
+        return "await Promise.all(" + js_join(a) + ")";
+    }
+    if name == "await_any" {
+        return "await Promise.race(" + js_join(a) + ")";
+    }
+    if name == "timeout" and len(a) == 2 {
+        return "await Promise.race([" + a[0] + ", new Promise((_, reject) => setTimeout(() => reject(new Error(\"timeout\")), " + a[1] + "))]).then(v => (" + js_open() + " _tag: \"Ok\", value: v " + js_close() + ")).catch(e => (" + js_open() + " _tag: \"Err\", value: e.message " + js_close() + "))";
+    }
+    if name == "sleep" and len(a) == 1 {
+        return "new Promise(resolve => setTimeout(resolve, " + a[0] + "))";
+    }
+    if name == "timestamp_ms" {
+        return "BigInt(Date.now())";
+    }
+    if name == "emit_event" and len(a) == 2 {
+        return "console.error(\"[EVENT] \" + " + a[0] + " + \": \" + " + a[1] + ")";
+    }
+    return name + "(" + js_join(a) + ")";
+}
+
+function js_http_request(args: Array<String>) returns String {
+    let mutable post: String = "";
+    if len(args) == 3 {
+        post = "opts.push(\"-X\", \"POST\", \"--data-raw\", " + args[2] + "); ";
+    }
+    return "(() => " + js_open() + " try " + js_open() + " const hdrs = JSON.parse(" + args[1] + " || \"" + js_open() + js_close() + "\"); const opts = [\"-s\", \"--proto\", \"=http,https\"]; for (const [k, v] of Object.entries(hdrs)) " + js_open() + " if (k.startsWith(\"@\") || /[\\r\\n]/.test(k + String(v))) throw new Error(\"invalid HTTP header\"); opts.push(\"-H\", k + \": \" + v); " + js_close() + " " + post + "opts.push(\"--\", " + args[0] + "); const result = require(\"child_process\").execFileSync(\"curl\", opts, " + js_open() + "encoding: \"utf-8\"" + js_close() + "); return " + js_open() + " _tag: \"Ok\", value: result " + js_close() + "; " + js_close() + " catch(e) " + js_open() + " return " + js_open() + " _tag: \"Err\", value: e.status === undefined ? e.message : \"curl exited with status \" + e.status " + js_close() + "; " + js_close() + " " + js_close() + ")()";
+}
+
+function js_statements(stmts: Array<IrStmt>, level: Int, capture: Bool) returns String {
+    let mutable text: String = "";
+    let mutable i: Int = 0;
+    while i < len(stmts) {
+        text = text + js_statement(stmts[i], level, capture);
+        i = i + 1;
+    }
+    return text;
+}
+
+function js_statement(s: IrStmt, level: Int, capture: Bool) returns String {
+    let pad: String = js_indent(level);
+    let k: Int = s.kind;
+    if k == compiler_ir.irst_return() {
+        let has_value: Bool = s.expr.kind != compiler_ir.irex_void();
+        if capture {
+            let mutable text: String = "";
+            if has_value {
+                text = pad + "__result = " + js_expression(s.expr) + ";\n";
+            }
+            return text + pad + "break __body;\n";
+        }
+        if has_value {
+            return pad + "return " + js_expression(s.expr) + ";\n";
+        }
+        return pad + "return;\n";
+    }
+    if k == compiler_ir.irst_let() {
+        return pad + "let " + s.name + " = " + js_expression(s.expr) + ";\n";
+    }
+    if k == compiler_ir.irst_assign() {
+        return pad + js_expression(s.target) + " = " + js_expression(s.expr) + ";\n";
+    }
+    if k == compiler_ir.irst_expr() {
+        return pad + js_expression(s.expr) + ";\n";
+    }
+    if k == compiler_ir.irst_if() {
+        return pad + js_if(s, level, capture);
+    }
+    if k == compiler_ir.irst_while() {
+        return pad + "while (" + js_expression(s.expr) + ") " + js_open() + "\n" + js_statements(s.then_body, level + 1, capture) + pad + js_close() + "\n";
+    }
+    if k == compiler_ir.irst_for() {
+        let mutable iterable: String = "";
+        if s.expr.kind == compiler_ir.irex_range() {
+            let lo: String = js_expression(s.expr.children[0]);
+            let hi: String = js_expression(s.expr.children[1]);
+            iterable = "Array.from(" + js_open() + " length: (" + hi + ") - (" + lo + ") " + js_close() + ", (_, i) => (" + lo + ") + i)";
+        } else {
+            iterable = js_expression(s.expr);
+        }
+        return pad + "for (const " + s.name + " of " + iterable + ") " + js_open() + "\n" + js_statements(s.then_body, level + 1, capture) + pad + js_close() + "\n";
+    }
+    if k == compiler_ir.irst_break() {
+        return pad + "break;\n";
+    }
+    if k == compiler_ir.irst_continue() {
+        return pad + "continue;\n";
+    }
+    return "";
+}
+
+function js_if(s: IrStmt, level: Int, capture: Bool) returns String {
+    let pad: String = js_indent(level);
+    let text: String = "if (" + js_expression(s.expr) + ") " + js_open() + "\n" + js_statements(s.then_body, level + 1, capture) + pad + js_close();
+    if not s.has_else {
+        return text + "\n";
+    }
+    if len(s.else_body) == 1 and s.else_body[0].kind == compiler_ir.irst_if() {
+        let branch: IrStmt = s.else_body[0];
+        let mutable next: String = text + " else if (" + js_expression(branch.expr) + ") " + js_open() + "\n" + js_statements(branch.then_body, level + 1, capture) + pad + js_close();
+        if branch.has_else {
+            next = next + " else " + js_open() + "\n" + js_statements(branch.else_body, level + 1, capture) + pad + js_close();
+        }
+        return next + "\n";
+    }
+    return text + " else " + js_open() + "\n" + js_statements(s.else_body, level + 1, capture) + pad + js_close() + "\n";
+}
+
+function js_contracts(clauses: Array<IrContract>, label: String, level: Int, strip: Bool) returns String {
+    if strip {
+        return "";
+    }
+    let pad: String = js_indent(level);
+    let mutable out: String = "";
+    let mutable i: Int = 0;
+    while i < len(clauses) {
+        let c: IrContract = clauses[i];
+        out = out + pad + "if (!(" + js_expression(c.expr) + ")) throw new Error(\"" + label + " failed: " + compiler_rustbe.escape_rust_string(c.raw_text) + "\");\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+function js_jsdoc_params(params: Array<IrParam>, pad: String) returns String {
+    let mutable out: String = "";
+    let mutable i: Int = 0;
+    while i < len(params) {
+        let p: IrParam = params[i];
+        out = out + pad + " * @param " + js_open() + js_type(p.param_type) + js_close() + " " + p.name + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+function js_signature_doc(f: IrFunction, headline: String, pad: String) returns String {
+    let mutable out: String = pad + "/**\n";
+    if headline != "" {
+        out = out + pad + " * " + headline + "\n";
+    }
+    return out + js_jsdoc_params(f.params, pad) + pad + " * @returns " + js_open() + js_type(f.return_type) + js_close() + "\n" + pad + " */\n";
+}
+
+function js_callable_body(f: IrFunction, level: Int, invariants: Bool, strip: Bool) returns String {
+    let pad: String = js_indent(level);
+    let mutable text: String = "";
+    let mutable i: Int = 0;
+    while i < len(f.old_captures) {
+        let cap: IrOldCapture = f.old_captures[i];
+        text = text + pad + "const " + cap.name + " = " + js_expression(cap.expr) + ";\n";
+        i = i + 1;
+    }
+    text = text + js_contracts(f.requires_clauses, "Precondition", level, strip);
+    let capture: Bool = f.return_type.name != "" and f.return_type.name != "Void" and (len(f.ensures_clauses) > 0 or invariants);
+    if capture {
+        text = text + pad + "let __result;\n" + pad + "__body: " + js_open() + "\n" + js_statements(f.body, level + 1, true) + pad + js_close() + "\n";
+    } else {
+        text = text + js_statements(f.body, level, false);
+    }
+    text = text + js_contracts(f.ensures_clauses, "Postcondition", level, strip);
+    if invariants {
+        text = text + pad + "this.__checkInvariants();\n";
+    }
+    if capture {
+        text = text + pad + "return __result;\n";
+    }
+    return text;
+}
+
+function js_function(f: IrFunction, strip: Bool) returns String {
+    let mutable keyword: String = "function ";
+    if f.is_async {
+        keyword = "async function ";
+    }
+    if f.is_entry {
+        return "/**\n * Entry function\n * @returns " + js_open() + "number" + js_close() + "\n */\n" + keyword + "__intent_main() " + js_open() + "\n" + js_statements(f.body, 1, false) + js_close() + "\n";
+    }
+    return js_signature_doc(f, "", "") + keyword + f.name + "(" + js_params(f.params) + ") " + js_open() + "\n" + js_callable_body(f, 1, false, strip) + js_close() + "\n";
+}
+
+function js_source_symbol(name: String, m: IrModule) returns String {
+    if not m.is_entry {
+        let prefix: String = compiler_lower.capitalize(m.name);
+        if name.starts_with(prefix) {
+            return name[len(prefix)..len(name)];
+        }
+    }
+    return name;
+}
+
+function js_enum(e: IrEnum, m: IrModule) returns String {
+    let mutable out: String = "/**\n * Enum: " + js_source_symbol(e.name, m) + "\n */\nconst " + e.name + " = " + js_open() + "\n";
+    let mutable i: Int = 0;
+    while i < len(e.variants) {
+        let v: IrEnumVariant = e.variants[i];
+        let params: String = js_params(v.fields);
+        out = out + "  " + v.name + ": (" + params + ") => (" + js_open() + " _tag: \"" + v.name + "\"";
+        if params != "" {
+            out = out + ", " + params;
+        }
+        out = out + " " + js_close() + "),\n";
+        i = i + 1;
+    }
+    return out + js_close() + ";\n";
+}
+
+function js_constructor(e: IrEntity, strip: Bool) returns String {
+    let f: IrFunction = e.constructor_fn;
+    let mutable out: String = "  /**\n   * Constructor\n" + js_jsdoc_params(f.params, "  ") + "   */\n  constructor(" + js_params(f.params) + ") " + js_open() + "\n";
+    out = out + js_contracts(f.requires_clauses, "Precondition", 2, strip);
+    let mutable i: Int = 0;
+    while i < len(e.fields) {
+        let prop: IrParam = e.fields[i];
+        out = out + "    this." + prop.name + " = " + js_default(prop.param_type) + ";\n";
+        i = i + 1;
+    }
+    let mutable j: Int = 0;
+    while j < len(f.old_captures) {
+        let cap: IrOldCapture = f.old_captures[j];
+        out = out + "    const " + cap.name + " = " + js_expression(cap.expr) + ";\n";
+        j = j + 1;
+    }
+    out = out + js_statements(f.body, 2, false) + js_contracts(f.ensures_clauses, "Postcondition", 2, strip);
+    if len(e.invariants) > 0 {
+        out = out + "    this.__checkInvariants();\n";
+    }
+    return out + "  " + js_close() + "\n";
+}
+
+function js_entity(e: IrEntity, m: IrModule, strip: Bool) returns String {
+    let mutable out: String = "/**\n * Entity: " + js_source_symbol(e.name, m) + "\n */\nclass " + e.name + " " + js_open() + "\n";
+    if e.has_constructor {
+        out = out + js_constructor(e, strip) + "\n";
+    }
+    let has_invariants: Bool = len(e.invariants) > 0;
+    if has_invariants {
+        out = out + "  /**\n   * Check invariants\n   */\n  __checkInvariants() " + js_open() + "\n" + js_contracts(e.invariants, "Invariant", 2, strip) + "  " + js_close() + "\n\n";
+    }
+    let mutable i: Int = 0;
+    while i < len(e.methods) {
+        let f: IrFunction = e.methods[i];
+        out = out + js_signature_doc(f, "Method: " + f.name, "  ") + "  " + f.name + "(" + js_params(f.params) + ") " + js_open() + "\n" + js_callable_body(f, 2, has_invariants, strip) + "  " + js_close() + "\n\n";
+        i = i + 1;
+    }
+    return out + js_close() + "\n";
+}
+
+function js_trait(t: IrTrait) returns String {
+    let mutable out: String = "/**\n * @interface " + t.name + "\n";
+    let mutable i: Int = 0;
+    while i < len(t.methods) {
+        let f: IrFunction = t.methods[i];
+        out = out + " * @method " + f.name + "\n" + js_jsdoc_params(f.params, "") + " * @returns " + js_open() + js_type(f.return_type) + js_close() + "\n";
+        i = i + 1;
+    }
+    return out + " */\n";
+}
+
+function js_impl(ib: IrImplBlock, m: IrModule, strip: Bool) returns String {
+    let mutable has_invariants: Bool = false;
+    let mutable ei: Int = 0;
+    while ei < len(m.entities) {
+        if m.entities[ei].name == ib.entity_name {
+            has_invariants = len(m.entities[ei].invariants) > 0;
+        }
+        ei = ei + 1;
+    }
+    let mutable out: String = "// impl " + ib.trait_name + " for " + js_source_symbol(ib.entity_name, m) + "\n";
+    let mutable i: Int = 0;
+    while i < len(ib.methods) {
+        let f: IrFunction = ib.methods[i];
+        out = out + js_signature_doc(f, "Method: " + f.name + " (impl " + ib.trait_name + ")", "") + ib.entity_name + ".prototype." + f.name + " = function(" + js_params(f.params) + ") " + js_open() + "\n" + js_callable_body(f, 1, has_invariants, strip) + js_close() + ";\n\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+function js_test_name(t: IrTest) returns String {
+    return "__test_" + compiler_rustbe.sanitise_test_name(t.name);
+}
+
+function js_test(t: IrTest) returns String {
+    let mutable keyword: String = "function ";
+    if t.is_async {
+        keyword = "async function ";
+    }
+    return keyword + js_test_name(t) + "() " + js_open() + "\n" + js_statements(t.body, 1, false) + js_close() + "\n";
+}
+
+function js_test_registry(tests: Array<IrTest>, name: String) returns String {
+    if len(tests) == 0 {
+        return "";
+    }
+    let mutable out: String = "const " + name + " = [\n";
+    let mutable i: Int = 0;
+    while i < len(tests) {
+        let t: IrTest = tests[i];
+        out = out + "  " + js_open() + " name: \"" + compiler_rustbe.escape_rust_string(t.name) + "\", isAsync: " + js_boolean(t.is_async) + ", fn: " + js_test_name(t) + " " + js_close() + ",\n";
+        i = i + 1;
+    }
+    return out + "];\n\n";
+}
+
+function js_module(m: IrModule, registry: String, strip: Bool) returns String {
+    let mutable out: String = "";
+    let mutable i: Int = 0;
+    while i < len(m.enums) {
+        out = out + js_enum(m.enums[i], m) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(m.entities) {
+        out = out + js_entity(m.entities[i], m, strip) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(m.traits) {
+        out = out + js_trait(m.traits[i]) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(m.impls) {
+        out = out + js_impl(m.impls[i], m, strip) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(m.functions) {
+        out = out + js_function(m.functions[i], strip) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(m.tests) {
+        out = out + js_test(m.tests[i]) + "\n";
+        i = i + 1;
+    }
+    return out + js_test_registry(m.tests, registry);
+}
+
+function js_invocation(m: IrModule) returns String {
+    let mutable i: Int = 0;
+    while i < len(m.functions) {
+        if m.functions[i].is_entry {
+            let head: String = "// Entry point invocation\n";
+            if m.functions[i].is_async {
+                return head + "__intent_main().then(code => process.exit(code)).catch(err => " + js_open() + " console.error(err); process.exit(1); " + js_close() + ");\n";
+            }
+            return head + "const __exitCode = __intent_main();\nprocess.exitCode = __exitCode;\n";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+function js_codepoint_runtime() returns String {
+    return "let __intent_codepoint_source;\nlet __intent_codepoint_array;\nfunction __intent_codepoints(text) " + js_open() + "\n  if (text.length < 1024) return Array.from(text);\n  if (text !== __intent_codepoint_source) " + js_open() + "\n    __intent_codepoint_array = Array.from(text);\n    __intent_codepoint_source = text;\n  " + js_close() + "\n  return __intent_codepoint_array;\n" + js_close() + "\n\n";
+}
+
+function js_assemble(header: String, body: String) returns String {
+    if body.contains("__intent_codepoints(") {
+        return header + js_codepoint_runtime() + body;
+    }
+    return header + body;
+}
+
+public function generate_js(m: IrModule, strip: Bool) returns String {
+    return js_assemble("// Generated JavaScript code from Intent\n\n", js_module(m, "__intent_tests", strip) + js_invocation(m));
+}
+
+public function generate_js_all(p: IrProgram, strip: Bool) returns String {
+    if len(p.modules) == 0 {
+        return "";
+    }
+    let mutable out: String = "";
+    let mutable registries: Array<String> = [];
+    let mutable i: Int = 0;
+    while i < len(p.modules) {
+        let m: IrModule = p.modules[i];
+        let registry: String = "__intent_tests_" + m.name;
+        out = out + js_module(m, registry, strip);
+        if len(m.tests) > 0 {
+            registries.push(registry);
+        }
+        i = i + 1;
+    }
+    if len(registries) > 0 {
+        out = out + "\n// Phase 17: cross-module test registry (ADR 0030)\nconst __intent_tests = [].concat(" + js_join(registries) + ");\n";
+    }
+    let invoke: String = js_invocation(p.modules[len(p.modules) - 1]);
+    if invoke != "" {
+        out = out + "\n" + invoke;
+    }
+    return js_assemble("// Generated JavaScript code from Intent (multi-file)\n\n", out);
+}

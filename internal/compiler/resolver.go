@@ -10,9 +10,9 @@ import (
 // ResolvedPackage describes one entry in the build list produced by MVS.
 type ResolvedPackage struct {
 	Name    string
-	Source  DependencySpec // Git source or Path source
+	Source  DependencySpec // git, path, or registry source
 	Version Version        // resolved version (highest patch at the minimum's major+minor floor)
-	Rev     string         // git commit hash (empty for path deps)
+	Rev     string         // git commit or registry archive digest (empty for path deps)
 	Deps    []string       // names of direct deps declared by this package
 }
 
@@ -168,8 +168,13 @@ func (d DependencySpec) IsPath() bool { return d.Path != "" }
 // IsGit reports whether the spec is a git-sourced dependency.
 func (d DependencySpec) IsGit() bool { return d.Git != "" }
 
+// IsRegistry reports whether the spec is a hosted registry dependency.
+func (d DependencySpec) IsRegistry() bool { return d.Registry != "" }
+
 func sourcesEqual(a, b DependencySpec) bool {
 	switch {
+	case a.IsRegistry() || b.IsRegistry():
+		return a.IsRegistry() && b.IsRegistry() && CanonicalSource(a) == CanonicalSource(b)
 	case a.IsGit() && b.IsGit():
 		return a.Git == b.Git
 	case a.IsPath() && b.IsPath():
@@ -185,6 +190,8 @@ func sourcesEqual(a, b DependencySpec) bool {
 
 func describeSource(d DependencySpec) string {
 	switch {
+	case d.IsRegistry():
+		return fmt.Sprintf("registry %q", d.Registry)
 	case d.IsGit():
 		return fmt.Sprintf("git %q", d.Git)
 	case d.IsPath():

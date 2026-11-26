@@ -23,7 +23,8 @@ type ModuleRegistry struct {
 	workspaceRoot     string                  // root for path traversal checks (may be parent of projectRoot)
 	manifest          *Manifest               // optional manifest from intent.toml
 	packageDirs       map[string]string       // package name -> resolved directory path
-	hasPackageImports bool                    // true if any source file uses a package import
+	registryLock      *Lockfile
+	hasPackageImports bool // true if any source file uses a package import
 }
 
 // NewModuleRegistry creates a new registry rooted at the given entry file.
@@ -59,6 +60,7 @@ func (r *ModuleRegistry) DiscoverDependencies() (*diagnostic.Diagnostics, error)
 	// Starting from the project root's intent.toml, we follow each package's
 	// own intent.toml to discover transitive dependencies.
 	r.packageDirs = make(map[string]string)
+	r.registryLock = nil
 	manifestPath := filepath.Join(r.projectRoot, "intent.toml")
 	if _, statErr := os.Stat(manifestPath); statErr != nil {
 		if !os.IsNotExist(statErr) {
@@ -324,8 +326,11 @@ func (r *ModuleRegistry) resolvePkgDir(baseDir, name string, dep DependencySpec)
 		}
 		return resolved, nil
 	}
+	if dep.IsRegistry() {
+		return r.resolveRegistryPackage(name, dep)
+	}
 	if dep.Version != "" {
-		homeDir, err := os.UserHomeDir()
+		cache, err := NewPackageCache()
 		if err != nil {
 			return "", fmt.Errorf("cannot resolve home directory for package cache: %w", err)
 		}
@@ -333,9 +338,45 @@ func (r *ModuleRegistry) resolvePkgDir(baseDir, name string, dep DependencySpec)
 		if err != nil {
 			return "", fmt.Errorf("invalid version constraint %q for package %q: %w", dep.Version, name, err)
 		}
-		return filepath.Join(homeDir, ".intent", "cache", name, resolved), nil
+		return cache.CachePath(name, resolved)
 	}
 	return "", nil
+}
+
+func (r *ModuleRegistry) resolveRegistryPackage(name string, dep DependencySpec) (string, error) {
+	if r.registryLock == nil {
+		lock, err := ReadLockfile(filepath.Join(r.projectRoot, "intent.lock"))
+		if err != nil {
+			return "", fmt.Errorf("registry dependency %s needs a valid intent.lock; run intentc pkg install: %w", name, err)
+		}
+		r.registryLock = lock
+	}
+	min, err := minVersionForDep(name, dep)
+	if err != nil {
+		return "", err
+	}
+	for _, p := range r.registryLock.Packages {
+		if p.Name != name || p.Source != CanonicalSource(dep) || p.Version.Major != min.Major || p.Version.Compare(min) < 0 {
+			continue
+		}
+		vendor := filepath.Join(r.projectRoot, "vendor", name+"-"+p.Version.String())
+		if _, err := os.Lstat(vendor); !os.IsNotExist(err) {
+			if err != nil {
+				return "", err
+			}
+			return vendor, verifyRegistryTree(vendor, p.Checksum)
+		}
+		cache, err := NewPackageCache()
+		if err != nil {
+			return "", err
+		}
+		dir, err := cache.RegistryPackageDir(p)
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("registry dependency %s@%s is not cached; run intentc pkg install", name, p.Version)
+		}
+		return dir, err
+	}
+	return "", fmt.Errorf("registry dependency %s is not satisfied by intent.lock; run intentc pkg install", name)
 }
 
 // resolvePackageImport resolves a package import to a list of .intent files.

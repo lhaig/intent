@@ -29,7 +29,7 @@ single-`Program` checker. This mirrors stage1's split: the Go `ModuleRegistry`
 is stage1's front-end too (`CheckAll` receives pre-loaded modules), so module
 discovery living in Go is consistent — not a shortcut around self-hosting.
 
-1. **Harness discovery** (`stage2CheckPaths`): for a multi-file entry, reuse
+1. **Harness discovery** (`stage2CheckArgs`): for a multi-file entry, reuse
    `NewModuleRegistry` / `DiscoverDependencies` / `TopologicalSort` to get the
    closure, and pass the entry first (its path is used for diagnostic output)
    followed by every other module path to the stage2 binary. Single-file entries
@@ -77,10 +77,20 @@ discovery living in Go is consistent — not a shortcut around self-hosting.
 - Performance: the stage2 checker is slow on large merged programs; hence the
   separate, non-`validate` gate.
 
+## Phase 58 follow-up
+
+Both stages share the module qualification rules for file names, declared module
+names, and package aliases. The harness passes the resolved source-to-target
+bindings to the Intent checker. It reads public declarations from each target
+and checks qualified constructor calls against the imports of their source
+module. Missing constructors produce diagnostics at the method-name token with
+the source file's path. The project fixture in `make diff-checker` covers
+dependency ordering, generic calls, and function precedence over constructors.
+
 ## References
 - [ADR 0056](0056-self-hosted-expression-inference.md) — the sound-but-incomplete
   strategy; this fixes the opposite failure (false positives on valid code).
-- `cmd/intentc/main.go` — `stage2CheckPaths`, `runStage2Checker`.
+- `cmd/intentc/main.go` — `stage2CheckArgs`, `runStage2Checker`.
 - `selfhost/checker/check_main.intent` — `merge_programs`.
 - `selfhost/checker/check.intent` — `check_program_seeded`.
 - `internal/compiler/compiler.go` — `CheckProject`; `internal/checker/checker.go`

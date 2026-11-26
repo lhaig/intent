@@ -68,17 +68,25 @@ type PackageInfo struct {
 // DependencySpec describes a single dependency. Phase 30 / ADR 0039 added
 // the Git field; Version semantics changed from constraint to minimum version.
 type DependencySpec struct {
-	Version string // minimum version (ADR 0039); legacy constraint form (^/~) still parses but is reinterpreted as >=
-	Path    string // local path (optional, for development)
-	Git     string // git source URL (e.g. "github.com/lhaig/foo"); requires Version; mutually exclusive with Path
+	Version  string // minimum version (ADR 0039); legacy constraint form (^/~) still parses but is reinterpreted as >=
+	Path     string // local path (optional, for development)
+	Git      string // git source URL (e.g. "github.com/lhaig/foo"); requires Version; mutually exclusive with Path
+	Registry string // HTTP(S) registry base URL; requires Version
 }
 
 // Validate enforces the mutual-exclusion + required-field rules for a
 // dependency spec:
-//   - at most one of {Path, Git} may be set
+//   - at most one of {Path, Git, Registry} may be set
 //   - Version + Path is not allowed (a path dep doesn't have a version)
 //   - Git requires Version
 func (d DependencySpec) Validate() error {
+	if d.IsRegistry() {
+		if d.Path != "" || d.Git != "" || d.Version == "" {
+			return fmt.Errorf("registry dependencies require a version and a single source")
+		}
+		_, err := canonicalRegistryURL(d.Registry)
+		return err
+	}
 	if d.Path != "" && d.Git != "" {
 		return fmt.Errorf("dependency cannot have both path %q and git %q", d.Path, d.Git)
 	}
@@ -247,6 +255,8 @@ func parseDependencyValue(value string, lineNum int, depName string) (Dependency
 				dep.Path = str
 			case "git":
 				dep.Git = str
+			case "registry":
+				dep.Registry = str
 			default:
 				return DependencySpec{}, nil, fmt.Errorf("line %d: unknown dependency key: %s", lineNum, pKey)
 			}
@@ -451,6 +461,8 @@ func WriteManifest(path string, m *Manifest) error {
 		for _, name := range names {
 			dep := m.Dependencies[name]
 			switch {
+			case dep.IsRegistry():
+				sb.WriteString(fmt.Sprintf("%s = { registry = %q, version = %q }\n", name, dep.Registry, dep.Version))
 			case dep.Git != "":
 				sb.WriteString(fmt.Sprintf("%s = { git = %q, version = %q }\n", name, dep.Git, dep.Version))
 			case dep.Path != "":

@@ -2,6 +2,7 @@ package jsbe
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -59,8 +60,8 @@ func TestGenerateHello(t *testing.T) {
 	if !strings.Contains(result, "return 0") {
 		t.Errorf("Expected return 0, got:\n%s", result)
 	}
-	if !strings.Contains(result, "process.exit(__exitCode)") {
-		t.Errorf("Expected process.exit call, got:\n%s", result)
+	if !strings.Contains(result, "process.exitCode = __exitCode") {
+		t.Errorf("Expected entry exit code assignment, got:\n%s", result)
 	}
 }
 
@@ -335,7 +336,7 @@ func TestGenerateAll(t *testing.T) {
 	if !strings.Contains(result, "function __intent_main()") {
 		t.Errorf("Expected entry function __intent_main, got:\n%s", result)
 	}
-	if !strings.Contains(result, "process.exit(__exitCode)") {
+	if !strings.Contains(result, "process.exitCode = __exitCode") {
 		t.Errorf("Expected entry point invocation, got:\n%s", result)
 	}
 }
@@ -477,7 +478,7 @@ function test_split(s: String) returns Array<String> {
 		name     string
 		expected string
 	}{
-		{"len", "BigInt(Array.from(s).length)"},
+		{"len", "__intent_codepoints(s).length"},
 		{"to_lowercase", "s.toLowerCase()"},
 		{"trim", "s.trim()"},
 		{"starts_with", "s.startsWith("},
@@ -488,6 +489,53 @@ function test_split(s: String) returns Array<String> {
 		if !strings.Contains(output, tt.expected) {
 			t.Errorf("[%s] expected output to contain %q, got:\n%s", tt.name, tt.expected, output)
 		}
+	}
+}
+
+func TestGenerateNodeCompilerPrimitives(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required to execute the generated program")
+	}
+	const src = `module test version "1.0";
+function quotient(a: Int, b: Int) returns Int { return a / b; }
+function ratio(a: Float, b: Float) returns Float { return a / b; }
+entry function main() returns Int {
+    let argv: Array<String> = args();
+    let source: String = match read_file(argv[1]) {
+        Ok(text) => text,
+        Err(_) => "",
+    };
+    print(quotient(-7, 2));
+    print(quotient(-1, 2));
+    print(ratio(7.0, 2.0));
+    print(source.len() == len(source));
+    print(source[0].to_codepoint());
+    print(source[0..1]);
+    print(source);
+    return 0;
+}`
+	dir := t.TempDir()
+	script := filepath.Join(dir, "main.js")
+	if err := os.WriteFile(script, []byte(generateJSFromSource(t, "node_compiler_primitives", src)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const head = "🌍"
+	input := head + strings.Repeat("a", 256*1024)
+	inputPath := filepath.Join(dir, "input.txt")
+	if err := os.WriteFile(inputPath, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command(node, script, inputPath).Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			t.Fatalf("Node.js: %v\n%s", err, exitErr.Stderr)
+		}
+		t.Fatal(err)
+	}
+	want := "-3\n0\n3.5\ntrue\n127757\n" + head + "\n" + input + "\n"
+	if string(output) != want {
+		t.Fatalf("Node.js output differs (got %d bytes, want %d)", len(output), len(want))
 	}
 }
 
@@ -624,9 +672,9 @@ function test_timestamp() returns Int {
 		name    string
 		pattern string
 	}{
-		{"http_post execSync", "execSync"},
-		{"http_post curl POST", "curl"},
-		{"http_get curl", "curl"},
+		{"HTTP curl argument vector", `execFileSync("curl", opts`},
+		{"HTTP raw POST data", `opts.push("-X", "POST", "--data-raw", body)`},
+		{"HTTP URL argument", `opts.push("--", url)`},
 		{"json_get JSON.parse", "JSON.parse"},
 		{"emit_event console.error", "console.error"},
 	}

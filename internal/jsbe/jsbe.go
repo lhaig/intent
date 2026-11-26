@@ -19,6 +19,23 @@ type Options struct {
 	StripContracts bool
 }
 
+const syncEntryInvocation = "const __exitCode = __intent_main();\nprocess.exitCode = __exitCode;\n"
+
+// These operations only read the codepoint array. Retaining the last long
+// string avoids rescanning the entire input on each lexer lookahead.
+const codepointRuntime = `let __intent_codepoint_source;
+let __intent_codepoint_array;
+function __intent_codepoints(text) {
+  if (text.length < 1024) return Array.from(text);
+  if (text !== __intent_codepoint_source) {
+    __intent_codepoint_array = Array.from(text);
+    __intent_codepoint_source = text;
+  }
+  return __intent_codepoint_array;
+}
+
+`
+
 // Generate produces JavaScript source code from a single IR Module.
 func Generate(mod *ir.Module, opts Options) string {
 	g := &generator{
@@ -42,9 +59,6 @@ func Generate(mod *ir.Module, opts Options) string {
 	for _, f := range mod.Functions {
 		g.functions[f.Name] = f
 	}
-
-	g.emitLine("// Generated JavaScript code from Intent")
-	g.emitLine("")
 
 	for _, e := range mod.Enums {
 		g.generateEnumDecl(e)
@@ -94,14 +108,20 @@ func Generate(mod *ir.Module, opts Options) string {
 				if f.IsAsync {
 					g.emitLine("__intent_main().then(code => process.exit(code)).catch(err => { console.error(err); process.exit(1); });")
 				} else {
-					g.emitLine("const __exitCode = __intent_main();")
-					g.emitLine("process.exit(__exitCode);")
+					g.emit(syncEntryInvocation)
 				}
 			}
 		}
 	}
 
-	return g.sb.String()
+	return assembleSource("// Generated JavaScript code from Intent\n\n", g.usesCodepoints, g.sb.String())
+}
+
+func assembleSource(header string, usesCodepoints bool, body string) string {
+	if usesCodepoints {
+		return header + codepointRuntime + body
+	}
+	return header + body
 }
 
 // GenerateForTest produces JS for `intentc test` consumption: identical to
@@ -114,6 +134,17 @@ func GenerateForTest(mod *ir.Module) string {
 	modCopy := *mod
 	modCopy.IsEntry = false
 	return Generate(&modCopy, Options{})
+}
+
+func emitSpecialization(seen map[string]bool, name string, specialized bool) bool {
+	if !specialized {
+		return true
+	}
+	if seen[name] {
+		return false
+	}
+	seen[name] = true
+	return true
 }
 
 // GenerateAll produces JavaScript from a multi-file IR Program.
@@ -154,7 +185,11 @@ func GenerateAll(prog *ir.Program, opts Options) string {
 		if !mod.IsEntry {
 			prefix := strings.ToUpper(mod.Name[:1]) + mod.Name[1:]
 			for _, e := range mod.Entities {
-				typeOrigins[e.Name] = prefix
+				if e.IsSpecialization {
+					typeOrigins[e.Name] = ""
+				} else {
+					typeOrigins[e.Name] = prefix
+				}
 			}
 			for _, e := range mod.Enums {
 				typeOrigins[e.Name] = prefix
@@ -168,15 +203,19 @@ func GenerateAll(prog *ir.Program, opts Options) string {
 	// module), so it must be mangled to the defining module's prefix instead.
 	funcOrigins := make(map[string]string)
 	for _, mod := range prog.Modules {
-		if !mod.IsEntry {
-			for _, f := range mod.Functions {
+		for _, f := range mod.Functions {
+			if f.IsSpecialization {
+				funcOrigins[f.Name] = ""
+			} else if !mod.IsEntry {
 				funcOrigins[f.Name] = mod.Name + "_"
 			}
 		}
 	}
 
 	var sb strings.Builder
-	sb.WriteString("// Generated JavaScript code from Intent (multi-file)\n\n")
+	var usesCodepoints bool
+	seenEntities := make(map[string]bool)
+	seenFunctions := make(map[string]bool)
 
 	for _, mod := range prog.Modules {
 		g := &generator{
@@ -210,6 +249,9 @@ func GenerateAll(prog *ir.Program, opts Options) string {
 			g.emitLine("")
 		}
 		for _, e := range mod.Entities {
+			if !emitSpecialization(seenEntities, e.Name, e.IsSpecialization) {
+				continue
+			}
 			g.generateEntity(e)
 			g.emitLine("")
 		}
@@ -222,6 +264,9 @@ func GenerateAll(prog *ir.Program, opts Options) string {
 			g.emitLine("")
 		}
 		for _, f := range mod.Functions {
+			if !emitSpecialization(seenFunctions, f.Name, f.IsSpecialization) {
+				continue
+			}
 			g.generateFunction(f)
 			g.emitLine("")
 		}
@@ -242,6 +287,7 @@ func GenerateAll(prog *ir.Program, opts Options) string {
 		}
 
 		sb.WriteString(g.sb.String())
+		usesCodepoints = usesCodepoints || g.usesCodepoints
 	}
 
 	// Phase 17 / ADR 0030: emit a unified __intent_tests array concatenating
@@ -267,19 +313,19 @@ func GenerateAll(prog *ir.Program, opts Options) string {
 					if f.IsAsync {
 						sb.WriteString("__intent_main().then(code => process.exit(code)).catch(err => { console.error(err); process.exit(1); });\n")
 					} else {
-						sb.WriteString("const __exitCode = __intent_main();\n")
-						sb.WriteString("process.exit(__exitCode);\n")
+						sb.WriteString(syncEntryInvocation)
 					}
 				}
 			}
 		}
 	}
 
-	return sb.String()
+	return assembleSource("// Generated JavaScript code from Intent (multi-file)\n\n", usesCodepoints, sb.String())
 }
 
 type generator struct {
 	sb             strings.Builder
+	usesCodepoints bool
 	indent         int
 	entities       map[string]*ir.Entity
 	enums          map[string]*ir.Enum
@@ -300,6 +346,11 @@ type generator struct {
 	// Preconditions, postconditions, and invariant-bearing __checkInvariants
 	// emission are gated on this flag.
 	stripContracts bool
+}
+
+func (g *generator) codepoints(text string) string {
+	g.usesCodepoints = true
+	return "__intent_codepoints(" + text + ")"
 }
 
 // emitContractCheck emits a single `if (!(cond)) throw new Error("...")`
@@ -420,6 +471,9 @@ func (g *generator) defaultValue(t *checker.Type) string {
 }
 
 func (g *generator) mangledEntityName(name string) string {
+	if e := g.entities[name]; e != nil && e.IsSpecialization {
+		return name
+	}
 	if g.classPrefix != "" {
 		return g.classPrefix + name
 	}
@@ -514,7 +568,7 @@ func (g *generator) generateFunction(f *ir.Function) {
 		g.emitLine("}")
 	} else {
 		fnName := f.Name
-		if g.namePrefix != "" {
+		if g.namePrefix != "" && !f.IsSpecialization {
 			fnName = g.namePrefix + f.Name
 		}
 
@@ -1085,6 +1139,9 @@ func (g *generator) generateExpr(e ir.Expr) string {
 		if expr.Op == lexer.IMPLIES {
 			return fmt.Sprintf("(!%s || %s)", left, right)
 		}
+		if expr.Op == lexer.SLASH && expr.Type != nil && expr.Type.Name == "Int" {
+			return fmt.Sprintf("((__a, __b) => { if (__b === 0) throw new Error(\"integer division by zero\"); return Math.trunc(__a / __b) || 0; })(%s, %s)", left, right)
+		}
 
 		return fmt.Sprintf("(%s %s %s)", left, op, right)
 
@@ -1158,18 +1215,17 @@ func (g *generator) generateExpr(e ir.Expr) string {
 		return fmt.Sprintf("[%s]", strings.Join(elems, ", "))
 
 	case *ir.IndexExpr:
-		// Phase 31 / ADR 0041: String indexing/slicing uses Array.from to handle
-		// codepoints uniformly across surrogate pairs.
+		// Phase 31 / ADR 0041: String indices count Unicode codepoints.
 		if objType := expr.Object.ExprType(); objType != nil && objType.Name == "String" {
-			obj := g.generateExpr(expr.Object)
+			chars := g.codepoints(g.generateExpr(expr.Object))
 			if rng, ok := expr.Index.(*ir.RangeExpr); ok {
 				start := g.generateExpr(rng.Start)
 				end := g.generateExpr(rng.End)
-				return fmt.Sprintf("Array.from(%s).slice(%s, %s).join('')", obj, start, end)
+				return fmt.Sprintf("%s.slice(%s, %s).join('')", chars, start, end)
 			}
 			idx := g.generateExpr(expr.Index)
 			// Codepoint at the i-th Unicode scalar value.
-			return fmt.Sprintf("Array.from(%s)[%s].codePointAt(0)", obj, idx)
+			return fmt.Sprintf("%s[%s].codePointAt(0)", chars, idx)
 		}
 		return fmt.Sprintf("%s[%s]",
 			g.generateExpr(expr.Object),
@@ -1259,8 +1315,8 @@ func (g *generator) generateCallExpr(expr *ir.CallExpr) string {
 		// non-entry modules calling local functions emit "fn is not defined"
 		// at runtime.
 		fnName := expr.Function
-		if _, isLocal := g.functions[expr.Function]; isLocal {
-			if g.namePrefix != "" {
+		if local := g.functions[expr.Function]; local != nil {
+			if g.namePrefix != "" && !local.IsSpecialization {
 				fnName = g.namePrefix + expr.Function
 			}
 		} else if prefix, ok := g.funcOrigins[expr.Function]; ok {
@@ -1288,7 +1344,7 @@ func (g *generator) generateBuiltinCall(expr *ir.CallExpr) string {
 			}
 			// Phase 31 / ADR 0041: String len is codepoint count, not UTF-16 code units.
 			if expr.Args[0].ExprType() != nil && expr.Args[0].ExprType().Name == "String" {
-				return fmt.Sprintf("(Array.from(%s).length)", arg)
+				return "(" + g.codepoints(arg) + ".length)"
 			}
 			return fmt.Sprintf("(%s.length)", arg)
 		}
@@ -1361,22 +1417,17 @@ func (g *generator) generateBuiltinCall(expr *ir.CallExpr) string {
 			arg := g.generateExpr(expr.Args[0])
 			return fmt.Sprintf("(process.env[%s] !== undefined ? { _tag: \"Some\", value: process.env[%s] } : { _tag: \"None\" })", arg, arg)
 		}
-	case "http_post":
-		if len(expr.Args) == 3 {
+	case "http_get", "http_post":
+		if len(expr.Args) == 2 || len(expr.Args) == 3 {
 			url := g.generateExpr(expr.Args[0])
 			headers := g.generateExpr(expr.Args[1])
-			body := g.generateExpr(expr.Args[2])
+			post := ""
+			if len(expr.Args) == 3 {
+				post = fmt.Sprintf(`opts.push("-X", "POST", "--data-raw", %s); `, g.generateExpr(expr.Args[2]))
+			}
 			return fmt.Sprintf(
-				`(() => { try { const hdrs = JSON.parse(%s); let curlHdrs = ""; for (const [k, v] of Object.entries(hdrs)) { curlHdrs += " -H \"" + k + ": " + v + "\""; } const result = require("child_process").execSync("curl -s -X POST" + curlHdrs + " -d " + JSON.stringify(%s) + " " + JSON.stringify(%s), {encoding: "utf-8"}); return { _tag: "Ok", value: result }; } catch(e) { return { _tag: "Err", value: e.message }; } })()`,
-				headers, body, url)
-		}
-	case "http_get":
-		if len(expr.Args) == 2 {
-			url := g.generateExpr(expr.Args[0])
-			headers := g.generateExpr(expr.Args[1])
-			return fmt.Sprintf(
-				`(() => { try { const hdrs = JSON.parse(%s); let curlHdrs = ""; for (const [k, v] of Object.entries(hdrs)) { curlHdrs += " -H \"" + k + ": " + v + "\""; } const result = require("child_process").execSync("curl -s" + curlHdrs + " " + JSON.stringify(%s), {encoding: "utf-8"}); return { _tag: "Ok", value: result }; } catch(e) { return { _tag: "Err", value: e.message }; } })()`,
-				headers, url)
+				`(() => { try { const hdrs = JSON.parse(%s || "{}"); const opts = ["-s", "--proto", "=http,https"]; for (const [k, v] of Object.entries(hdrs)) { if (k.startsWith("@") || /[\r\n]/.test(k + String(v))) throw new Error("invalid HTTP header"); opts.push("-H", k + ": " + v); } %sopts.push("--", %s); const result = require("child_process").execFileSync("curl", opts, {encoding: "utf-8"}); return { _tag: "Ok", value: result }; } catch(e) { return { _tag: "Err", value: e.status === undefined ? e.message : "curl exited with status " + e.status }; } })()`,
+				headers, post, url)
 		}
 	case "json_get":
 		if len(expr.Args) == 2 {
@@ -1443,6 +1494,9 @@ func (g *generator) generateMethodCallExpr(expr *ir.MethodCallExpr) string {
 			// name or package name.
 			return fmt.Sprintf("new %s(%s)", g.mangledClassName(expr.Method), strings.Join(args, ", "))
 		}
+		if prefix, specialized := g.funcOrigins[expr.Method]; specialized && prefix == "" {
+			return fmt.Sprintf("%s(%s)", expr.Method, strings.Join(args, ", "))
+		}
 
 		// Resolve module prefix: moduleManglings maps declaration names to file-based prefixes
 		prefix := expr.ModuleName + "_"
@@ -1507,7 +1561,7 @@ func (g *generator) generateMethodCallExpr(expr *ir.MethodCallExpr) string {
 		switch expr.Method {
 		case "len":
 			// Phase 31 / ADR 0041: codepoint count, not UTF-16 code units.
-			return fmt.Sprintf("BigInt(Array.from(%s).length)", obj)
+			return g.codepoints(obj) + ".length"
 		case "to_lowercase":
 			return fmt.Sprintf("%s.toLowerCase()", obj)
 		case "trim":

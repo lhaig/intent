@@ -1093,7 +1093,7 @@ test "annotations: two-arg @target_specific round-trips" {
     assert_eq(out, src);
 }
 
-test "annotations: parser captures annotation string on TestDecl" {
+test "annotations: parser captures annotation arguments and position" {
     let src: String = "module m version \"1.0.0\";\n\n"
         + "@target_specific(\"rust\", \"js\")\n"
         + "test \"annotated\" " + '{'.to_string() + "\n"
@@ -1104,7 +1104,10 @@ test "annotations: parser captures annotation string on TestDecl" {
     assert_eq(len(prog.tests), 1);
     let t: TestDecl = prog.tests[0];
     assert_eq(len(t.annotations), 1);
-    assert_eq(t.annotations[0], "@target_specific(\"rust\", \"js\")");
+    assert_eq(t.annotations[0].name, "target_specific");
+    assert_eq(t.annotations[0].args, ["rust", "js"]);
+    assert_eq(t.annotations[0].line, 3);
+    assert_eq(t.annotations[0].column, 1);
 }
 
 test "annotations: test without annotation has empty annotations list" {

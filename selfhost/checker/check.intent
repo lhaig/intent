@@ -276,21 +276,28 @@ public function empty_type_array() returns Array<Type> {
     return a;
 }
 
-// type_to_string — render a Type as stage1 Type.String() does: `Name` for a
-// leaf, `Name<arg, arg>` for a generic. (Fn types never reach here: inference
-// returns Unknown for lambdas/function refs.)
+// type_to_string — render a Type using the same syntax as stage1 Type.String().
 public function type_to_string(t: Type) returns String {
     if len(t.type_args) == 0 {
         return t.name;
     }
+    let is_function: Bool = t.name == "Fn";
     let mutable s: String = t.name + "<";
+    let mutable count: Int = len(t.type_args);
+    if is_function {
+        s = "Fn(";
+        count = t.fn_param_count;
+    }
     let mutable i: Int = 0;
-    while i < len(t.type_args) {
+    while i < count {
         if i > 0 {
             s = s + ", ";
         }
         s = s + type_to_string(t.type_args[i]);
         i = i + 1;
+    }
+    if is_function {
+        return s + ") -> " + type_to_string(t.type_args[count]);
     }
     return s + ">";
 }
@@ -316,12 +323,15 @@ public function type_equal(a: Type, b: Type) returns Bool {
 
 // assert_eq_unsupported_reason — why `t` cannot be compared with assert_eq, or ""
 // if it can. Mirrors stage1 assertEqUnsupportedReason (checker.go:3249): order
-// Float -> Map -> Future -> entity(no-eq / eq-signature) -> generic recursion.
+// Float -> Fn -> Map -> Future -> entity(no-eq / eq-signature) -> generic recursion.
 // The Float case is by name; Map/Future by name (before the generic branch);
 // generic recursion (Array/Option/Result) reports the first non-comparable arg.
 public function assert_eq_unsupported_reason(t: Type, prog: Program) returns String {
     if t.name == "Float" {
         return "assert_eq does not support Float; use assert_close(actual, expected, epsilon) for floating-point comparisons";
+    }
+    if t.name == "Fn" {
+        return "assert_eq does not support function types";
     }
     if t.name == "Map" {
         return "assert_eq does not support Map; compare maps via their keys() and get(key, default) instead";
@@ -720,6 +730,183 @@ function operator_error_message(op: String, lt: Type, rt: Type) returns String {
     return "operator '" + operator_display(op) + "' not defined for " + lt.name + " and " + rt.name;
 }
 
+// Return types from stage1 checkMethodCallExpr's built-in receiver branches.
+function builtin_method_return(receiver: Type, method_name: String) returns Type {
+    let name: String = receiver.name;
+    let argc: Int = len(receiver.type_args);
+    if name == "Array" and argc == 1 and method_name == "push" {
+        return type_named("Void");
+    }
+    if name == "Map" and argc == 2 {
+        if method_name == "get" {
+            return receiver.type_args[1];
+        }
+        if method_name == "set" or method_name == "remove" {
+            return type_named("Void");
+        }
+        if method_name == "contains" {
+            return type_named("Bool");
+        }
+        if method_name == "keys" {
+            let key: Type = receiver.type_args[0];
+            let args: Array<Type> = [key];
+            return Type("Array", args, 0);
+        }
+    }
+    if (name == "Result" and argc == 2 and (method_name == "is_ok" or method_name == "is_err")) or (name == "Option" and argc == 1 and (method_name == "is_some" or method_name == "is_none")) {
+        return type_named("Bool");
+    }
+    if name == "String" {
+        if method_name == "len" {
+            return type_named("Int");
+        }
+        if method_name == "to_lowercase" or method_name == "trim" {
+            return type_named("String");
+        }
+        if method_name == "starts_with" or method_name == "contains" {
+            return type_named("Bool");
+        }
+        if method_name == "split" {
+            let args: Array<Type> = [type_named("String")];
+            return Type("Array", args, 0);
+        }
+    }
+    if method_name == "to_string" and (name == "Int" or name == "Float" or name == "Bool" or name == "Char") {
+        return type_named("String");
+    }
+    if name == "Char" {
+        if method_name == "to_codepoint" {
+            return type_named("Int");
+        }
+        if method_name == "is_digit" or method_name == "is_alpha" or method_name == "is_alphanumeric" or method_name == "is_whitespace" or method_name == "is_lowercase" or method_name == "is_uppercase" {
+            return type_named("Bool");
+        }
+    }
+    return type_unknown();
+}
+
+function infer_lambda_type(e: Expr, scope: Scope, prog: Program) returns Type {
+    let entities: Array<String> = collect_entity_names(prog);
+    let enums: Array<String> = collect_enum_names(prog);
+    let no_type_params: Array<String> = shared_ast.empty_string_array();
+    let mutable lambda_scope: Scope = scope_enter(scope);
+    let mutable signature: Array<Type> = empty_type_array();
+    let mutable i: Int = 0;
+    while i < len(e.lambda_params) {
+        let p: Param = e.lambda_params[i];
+        let t: Type = parse_type(p.type_name);
+        if not type_is_known(t, entities, enums, no_type_params) {
+            return type_unknown();
+        }
+        signature.push(t);
+        lambda_scope = scope_define_typed(lambda_scope, p.name, t);
+        i = i + 1;
+    }
+    let body_type: Type = infer_expr_type(e.children[0], lambda_scope, prog);
+    if is_unknown_type(body_type) {
+        return type_unknown();
+    }
+    if e.str_value != "" {
+        let declared: Type = parse_type(e.str_value);
+        if not type_equal(declared, body_type) {
+            return type_unknown();
+        }
+    }
+    signature.push(body_type);
+    return Type("Fn", signature, i);
+}
+
+// -1 means an ordinary receiver, 0 means a module-qualified call, and 1 means
+// the call names an exported entity without a constructor. A function export
+// always takes precedence over entities, then the first entity export wins.
+function qualified_call_status(callee: Expr, imports: Array<QualifiedImport>) returns Int {
+    if len(imports) == 0 or callee.kind != shared_ast.ex_field() {
+        return -1;
+    }
+    let recv: Expr = callee.children[0];
+    if recv.kind != shared_ast.ex_ident() {
+        return -1;
+    }
+    let mutable base: String = "";
+    let mutable state: Int = -1;
+    let mutable found_entity: Bool = false;
+    let mutable i: Int = 0;
+    while i < len(imports) {
+        let binding: QualifiedImport = imports[i];
+        if binding.source_module == callee.source_module and binding.qualifier == recv.name {
+            if base == "" {
+                base = parse_type(callee.name).name;
+            }
+            if name_seen(binding.functions, base) {
+                return 0;
+            }
+            if state < 0 {
+                state = 0;
+            }
+            if not found_entity and name_seen(binding.entities, base) {
+                found_entity = true;
+                if name_seen(binding.entities_without_constructor, base) {
+                    state = 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return state;
+}
+
+// Resolve the static return types used by closures, or Unknown when a call
+// requires dependent type information that inference does not have.
+function named_call_return(name: String, scope: Scope, prog: Program) returns Type {
+    if name == "len" or name == "timestamp_ms" {
+        return type_named("Int");
+    }
+    if name == "file_exists" {
+        return type_named("Bool");
+    }
+    if name == "print" or name == "assert" or name == "assert_eq" or name == "assert_close" or name == "assert_panics" or name == "emit_event" {
+        return type_named("Void");
+    }
+    if name == "args" {
+        return parse_type("Array<String>");
+    }
+    if name == "env_get" or name == "json_get" or name == "json_path" {
+        return parse_type("Option<String>");
+    }
+    if name == "read_file" or name == "http_get" or name == "http_post" {
+        return parse_type("Result<String, String>");
+    }
+    if name == "create_dir" or name == "write_file" {
+        return parse_type("Result<Void, String>");
+    }
+    if name == "char_from_codepoint" {
+        return parse_type("Result<Char, String>");
+    }
+    if name == "sleep" {
+        return parse_type("Future<Void>");
+    }
+    if builtin_arity(name) >= 0 or find_entity_index(prog, name) >= 0 {
+        return type_unknown();
+    }
+    let fn_type: Type = scope_type_of(scope, name);
+    if fn_type.name == "Fn" and len(fn_type.type_args) > fn_type.fn_param_count {
+        return fn_type.type_args[fn_type.fn_param_count];
+    }
+    let mutable i: Int = 0;
+    while i < len(prog.functions) {
+        let f: FunctionDecl = prog.functions[i];
+        if f.name == name and len(f.type_params) == 0 {
+            let ret: Type = parse_type(f.return_type);
+            if type_is_known(ret, collect_entity_names(prog), collect_enum_names(prog), f.type_params) {
+                return ret;
+            }
+            return type_unknown();
+        }
+        i = i + 1;
+    }
+    return type_unknown();
+}
+
 public function infer_expr_type(e: Expr, scope: Scope, prog: Program) returns Type {
     if e.kind == shared_ast.ex_int() {
         return type_named("Int");
@@ -744,6 +931,9 @@ public function infer_expr_type(e: Expr, scope: Scope, prog: Program) returns Ty
     }
     if e.kind == shared_ast.ex_paren() {
         return infer_expr_type(e.children[0], scope, prog);
+    }
+    if e.kind == shared_ast.ex_lambda() {
+        return infer_lambda_type(e, scope, prog);
     }
     if e.kind == shared_ast.ex_unary() {
         // `not x` is Bool; unary `-x` has the operand's numeric type.
@@ -780,13 +970,22 @@ public function infer_expr_type(e: Expr, scope: Scope, prog: Program) returns Ty
     }
     if e.kind == shared_ast.ex_call() {
         let callee: Expr = e.children[0];
+        if callee.kind == shared_ast.ex_ident() {
+            return named_call_return(callee.name, scope, prog);
+        }
         if callee.kind == shared_ast.ex_field() {
             // Method call `recv.m(args)`: type it as m's declared return type,
             // substituting a bare type-param return through the receiver's type
-            // args (stage1 checkMethodCallExpr:2529). Built-in-receiver methods
-            // (Array/Map/String/Char/Result/Option) are not resolved here → Unknown.
+            // args after checking the built-in receiver methods.
+            if qualified_call_status(callee, prog.qualified_imports) >= 0 {
+                return type_unknown();
+            }
             let recv_t: Type = infer_expr_type(callee.children[0], scope, prog);
             if not is_unknown_type(recv_t) {
+                let builtin: Type = builtin_method_return(recv_t, callee.name);
+                if not is_unknown_type(builtin) {
+                    return builtin;
+                }
                 let midx: Int = find_entity_index(prog, recv_t.name);
                 if midx >= 0 {
                     let mdecls: Array<FunctionDecl> = entity_method_decls(prog, recv_t.name, callee.name);
@@ -802,7 +1001,7 @@ public function infer_expr_type(e: Expr, scope: Scope, prog: Program) returns Ty
         }
         return type_unknown();
     }
-    // index / match / array / range / lambda / try / await / spawn — deferred
+    // index / match / array / range / try / await / spawn — deferred
     // (need element / call-return inference). Unknown → sound skip.
     return type_unknown();
 }
@@ -874,7 +1073,15 @@ public function build_global_scope(prog: Program) returns Scope {
     }
     let mutable fi: Int = 0;
     while fi < len(prog.functions) {
-        s = scope_define(s, prog.functions[fi].name);
+        let f: FunctionDecl = prog.functions[fi];
+        let mutable t: Type = type_unknown();
+        if f.return_type.starts_with("Fn(") {
+            let declared: Type = parse_type(f.return_type);
+            if type_is_known(declared, collect_entity_names(prog), collect_enum_names(prog), f.type_params) {
+                t = declared;
+            }
+        }
+        s = scope_define_typed(s, f.name, t);
         fi = fi + 1;
     }
     let mutable ti: Int = 0;
@@ -1765,6 +1972,14 @@ function check_expr_names(e: Expr, scope: Scope, fn_names: Array<String>, fn_cou
             // recurse args for undeclared-variable.
         } else {
             if callee.kind == shared_ast.ex_field() {
+                if qualified_call_status(callee, prog.qualified_imports) == 1 {
+                    let mod_name: String = callee.children[0].name;
+                    let ent_name: String = parse_type(callee.name).name;
+                    let mutable d: CheckDiag = CheckDiag(callee.line, callee.column, "entity '" + mod_name + "." + ent_name + "' has no constructor");
+                    d.source_module = callee.source_module;
+                    diags.push(d);
+                    return diags;
+                }
                 // Method call `recv.method(args)`: recurse the receiver only
                 // (callee.children[0]); the method name is not a variable.
                 let recv: Expr = callee.children[0];
@@ -2044,11 +2259,12 @@ function check_expr_names(e: Expr, scope: Scope, fn_names: Array<String>, fn_cou
         return diags;
     }
     if e.kind == shared_ast.ex_lambda() {
-        // Recurse body (children[0]) in a child scope with lambda params defined.
+        // Lambda parameters are in scope while checking the body.
         let mutable lam_scope: Scope = scope_enter(scope);
         let mutable lpi: Int = 0;
         while lpi < len(e.lambda_params) {
-            lam_scope = scope_define(lam_scope, e.lambda_params[lpi].name);
+            let p: Param = e.lambda_params[lpi];
+            lam_scope = scope_define_typed(lam_scope, p.name, parse_type(p.type_name));
             lpi = lpi + 1;
         }
         let mutable lamd: Array<CheckDiag> = check_expr_names(e.children[0], lam_scope, fn_names, fn_counts, var_names, var_counts, prog);
@@ -2110,17 +2326,18 @@ public entity CheckDiag {
     // 0 so every existing CheckDiag(...) call stays an error; check_diag_warn
     // builds warnings.
     field severity: Int;
+    field source_module: Int;
 
     constructor(line: Int, column: Int, message: String) {
         self.line = line;
         self.column = column;
         self.message = message;
         self.severity = 0;
+        self.source_module = 0;
     }
 }
 
-// check_diag_warn — a warning-severity diagnostic (severity 1). Mirrors stage1
-// diag.Warningf; the checker's only warning today is async-test-no-await.
+// check_diag_warn — a warning-severity diagnostic, matching stage1 diag.Warningf.
 public function check_diag_warn(line: Int, column: Int, message: String) returns CheckDiag {
     let mutable d: CheckDiag = CheckDiag(line, column, message);
     d.severity = 1;
@@ -2132,6 +2349,11 @@ public function check_diag_warn(line: Int, column: Int, message: String) returns
 // by "\n". Empty diags array → empty string. NO trailing newline.
 
 public function format_diags(diags: Array<CheckDiag>, file: String) returns String {
+    let paths: Array<String> = [file];
+    return format_diags_with_paths(diags, paths);
+}
+
+public function format_diags_with_paths(diags: Array<CheckDiag>, paths: Array<String>) returns String {
     if len(diags) == 0 {
         return "";
     }
@@ -2142,6 +2364,7 @@ public function format_diags(diags: Array<CheckDiag>, file: String) returns Stri
             s = s + "\n";
         }
         let d: CheckDiag = diags[i];
+        let file: String = paths[d.source_module];
         if d.severity == 1 {
             s = s + "warning[" + file + ":" + d.line.to_string() + ":" + d.column.to_string() + "]: " + d.message;
         } else {
@@ -2355,29 +2578,115 @@ function check_fn_signature_types(f: FunctionDecl, entity_names: Array<String>, 
     return diags;
 }
 
-// check_extern_signature_types — emit `unknown type 'BASE'` for any extern param
-// (anchored at the param) or return type (anchored at the EXTERN keyword, matching
-// stage1 registerFunctions:804-833 which uses ext.Pos() for the return, not the
-// return-type node). Externs carry no generic type params.
-function check_extern_signature_types(x: ExternDecl, entity_names: Array<String>, enum_names: Array<String>) returns Array<CheckDiag> {
+// Check an already resolved extern type against the Rust FFI bridge.
+function ffi_bridge_reason(t: Type, entity_names: Array<String>, enum_names: Array<String>) returns String {
+    let name: String = t.name;
+    if name == "Int" or name == "Float" or name == "Bool" or name == "String" or name == "Void" {
+        return "";
+    }
+    if name == "Array" or name == "Result" or name == "Option" {
+        let mutable i: Int = 0;
+        while i < len(t.type_args) {
+            let reason: String = ffi_bridge_reason(t.type_args[i], entity_names, enum_names);
+            if reason != "" {
+                if name == "Array" {
+                    return "Array element type: " + reason;
+                }
+                if name == "Option" {
+                    return "Option inner type: " + reason;
+                }
+                if i == 0 {
+                    return "Result Ok type: " + reason;
+                }
+                return "Result Err type: " + reason;
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+    if name == "Map" {
+        return "Map<K,V> is not supported across the FFI boundary (see ADR 0028)";
+    }
+    if name == "Future" {
+        return "Future<T> is not supported across the FFI boundary";
+    }
+    if name == "Fn" {
+        return "Fn(...) closures are not supported across the FFI boundary";
+    }
+    if name_seen(entity_names, name) {
+        return "entity types are not supported across the FFI boundary";
+    }
+    if name_seen(enum_names, name) {
+        return "user-defined enums are not supported across the FFI boundary (only Result and Option)";
+    }
+    return "type '" + name + "' is not bridgeable; supported: Int, Float, Bool, String, Void, Array<T>, Result<T,E>, Option<T>";
+}
+
+// Match stage1's parameter and return-type diagnostic locations. The return
+// type is anchored at the extern declaration, and unknown types take precedence.
+function check_extern_signature_types(x: ExternDecl, prog: Program, entity_names: Array<String>, enum_names: Array<String>) returns Array<CheckDiag> {
     let mutable diags: Array<CheckDiag> = [];
-    let no_tps: Array<String> = shared_ast.empty_string_array();
     let mutable i: Int = 0;
     while i < len(x.params) {
         let p: Param = x.params[i];
-        let pt: Type = parse_type(p.type_name);
-        if not type_is_known(pt, entity_names, enum_names, no_tps) {
-            diags.push(CheckDiag(p.line, p.column, "unknown type '" + pt.name + "'"));
+        let message: String = extern_type_message(p.type_name, "extern function '" + x.func_name + "' parameter '" + p.name + "': ", prog, entity_names, enum_names);
+        if message != "" {
+            diags.push(CheckDiag(p.line, p.column, message));
         }
         i = i + 1;
     }
     if x.return_type != "" {
-        let rt: Type = parse_type(x.return_type);
-        if not type_is_known(rt, entity_names, enum_names, no_tps) {
-            diags.push(CheckDiag(x.line, x.column, "unknown type '" + rt.name + "'"));
+        let message: String = extern_type_message(x.return_type, "extern function '" + x.func_name + "' return type: ", prog, entity_names, enum_names);
+        if message != "" {
+            diags.push(CheckDiag(x.line, x.column, message));
         }
     }
     return diags;
+}
+
+// Stage1 validates entity type-argument counts and ignores type arguments on
+// non-generic entities and enums. Apply those rules before the known-type check.
+function normalize_extern_type(t: Type, prog: Program, enum_names: Array<String>) returns Type {
+    if len(t.type_args) == 0 {
+        return t;
+    }
+    let name: String = t.name;
+    let builtin: Bool = name == "Array" or name == "Result" or name == "Option" or name == "Future" or name == "Fn" or name == "Map";
+    if not builtin {
+        let entity_index: Int = find_entity_index(prog, name);
+        if entity_index >= 0 {
+            let count: Int = len(prog.entities[entity_index].type_params);
+            if count == 0 {
+                return type_named(name);
+            }
+            if len(t.type_args) != count {
+                return type_named("");
+            }
+        } else if name_seen(enum_names, name) {
+            return type_named(t.name);
+        }
+    }
+    let mutable args: Array<Type> = empty_type_array();
+    let mutable i: Int = 0;
+    while i < len(t.type_args) {
+        args.push(normalize_extern_type(t.type_args[i], prog, enum_names));
+        i = i + 1;
+    }
+    return Type(name, args, t.fn_param_count);
+}
+
+function extern_type_message(type_name: String, prefix: String, prog: Program, entity_names: Array<String>, enum_names: Array<String>) returns String {
+    let declared: Type = parse_type(type_name);
+    let resolved: Type = normalize_extern_type(declared, prog, enum_names);
+    let no_tps: Array<String> = shared_ast.empty_string_array();
+    if not type_is_known(resolved, entity_names, enum_names, no_tps) {
+        return "unknown type '" + declared.name + "'";
+    }
+    let reason: String = ffi_bridge_reason(resolved, entity_names, enum_names);
+    if reason != "" {
+        return prefix + reason;
+    }
+    return "";
 }
 
 function check_dup_functions(prog: Program) returns Array<CheckDiag> {
@@ -2402,11 +2711,10 @@ function check_dup_functions(prog: Program) returns Array<CheckDiag> {
         }
         i = i + 1;
     }
-    // Externs are registered here too (stage1 registerFunctions handles both):
-    // resolve their param/return annotation types for `unknown type`.
+    // Stage1 registers externs after ordinary functions.
     let mutable xi: Int = 0;
     while xi < len(prog.externs) {
-        let edx: Array<CheckDiag> = check_extern_signature_types(prog.externs[xi], entity_names, enum_names);
+        let edx: Array<CheckDiag> = check_extern_signature_types(prog.externs[xi], prog, entity_names, enum_names);
         let mutable ej: Int = 0;
         while ej < len(edx) {
             diags.push(edx[ej]);
@@ -2505,7 +2813,7 @@ function check_body_stmts(stmts: Array<Stmt>, loop_depth: Int, in_test: Bool, te
                         let decl_t: Type = parse_type(s.type_name);
                         let rhs_t: Type = infer_expr_type(s.expr, cur_scope, prog);
                         if not is_unknown_type(rhs_t) {
-                            if rhs_t.name != decl_t.name {
+                            if not type_equal(rhs_t, decl_t) {
                                 diags.push(CheckDiag(s.line, s.column, "type mismatch: cannot assign " + rhs_t.name + " to " + decl_t.name));
                             }
                         }
@@ -2984,11 +3292,59 @@ function stmts_have_await(stmts: Array<Stmt>) returns Bool {
     return false;
 }
 
+function quote_annotation_value(text: String) returns String {
+    let mutable quoted: String = "\"";
+    let mutable i: Int = 0;
+    while i < len(text) {
+        let c: Char = text[i];
+        if c == '\\' or c == '"' {
+            quoted = quoted + "\\";
+        }
+        quoted = quoted + c.to_string();
+        i = i + 1;
+    }
+    return quoted + "\"";
+}
+
+function check_test_annotations(t: TestDecl) returns Array<CheckDiag> {
+    let mutable diags: Array<CheckDiag> = [];
+    let mutable seen: Bool = false;
+    let mutable i: Int = 0;
+    while i < len(t.annotations) {
+        let a: TestAnnotation = t.annotations[i];
+        if a.name == "target_specific" {
+            if seen {
+                diags.push(CheckDiag(a.line, a.column, "duplicate @target_specific annotation on test " + quote_annotation_value(t.name)));
+            } else {
+                seen = true;
+                let mutable j: Int = 0;
+                while j < len(a.args) {
+                    let target: String = a.args[j];
+                    if target == "wasm" {
+                        diags.push(check_diag_warn(a.line, a.column, "@target_specific(\"wasm\") will never run; WASM rejects all test declarations (phase 16 task 16.6)"));
+                    } else if target != "rust" and target != "js" {
+                        diags.push(CheckDiag(a.line, a.column, "@target_specific: " + quote_annotation_value(target) + " is not a recognised target (expected: rust, js, wasm)"));
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return diags;
+}
+
 function check_tests(prog: Program, global: Scope, fn_names: Array<String>, fn_counts: Array<Int>, var_names: Array<String>, var_counts: Array<Int>) returns Array<CheckDiag> {
     let mutable diags: Array<CheckDiag> = [];
     let mutable i: Int = 0;
     while i < len(prog.tests) {
         let t: TestDecl = prog.tests[i];
+        let annotations: Array<CheckDiag> = check_test_annotations(t);
+        let mutable ai: Int = 0;
+        while ai < len(annotations) {
+            diags.push(annotations[ai]);
+            ai = ai + 1;
+        }
         // Async tests set the context too (stage1 checkTest:1002
         // c.inAsyncFunc = t.IsAsync). Phase 48j-c2d.
         let test_scope: Scope = scope_set_async(scope_enter(global), t.is_async);

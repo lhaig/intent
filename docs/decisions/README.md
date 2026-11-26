@@ -93,3 +93,5 @@ What follows from this decision? Trade-offs accepted.
 | 0059 | [Self-hosted compiler — IR node model](0059-self-hosted-ir-node-model.md) | 2026-07-07 | accepted (Phase 55a) |
 | 0060 | [Osprey as an emit target — declined](0060-osprey-backend-declined.md) | 2026-07-09 | accepted (decision: decline) |
 | 0061 | [Cross-package code generation — support matrix and fixes](0061-cross-package-codegen.md) | 2026-07-10 | accepted (Phase 59) |
+| 0062 | [Versioned HTTP package registry](0062-versioned-http-package-registry.md) | 2026-11-26 | accepted |
+| 0063 | [JavaScript and WebAssembly toolchain bootstraps](0063-javascript-wasi-bootstrap.md) | 2026-11-26 | accepted |

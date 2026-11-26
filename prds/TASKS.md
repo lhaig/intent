@@ -7,6 +7,15 @@ shipped summaries remain in [docs/ROADMAP.md](../docs/ROADMAP.md).
 
 Resuming? Read [NEXT-STEPS.md](NEXT-STEPS.md) first.
 
+## Roadmap follow-up
+
+| Task | Status | Verification |
+|---|---|---|
+| Deterministic generic specialization order | DONE | Single-file and project ordering tests, plus matching Rust output for multiple generics in `make diff-emit`. |
+| JavaScript and WebAssembly self-hosting | DONE | `make bootstrap-stage3-js` and `make bootstrap-stage3-wasm` reproduce all four tools. The differential gates match 40 JavaScript and 10 bare WebAssembly artifacts. [ADR 0063](../docs/decisions/0063-javascript-wasi-bootstrap.md) |
+| [Phase 58 checker parity](backlog/prd-phase-58-checker-parity-tail.md) | DONE | `make diff-checker` matches 116 inputs, including a multi-file package fixture. `make selfcheck-checker` matches all 15 core toolchain modules. |
+| [Versioned package registry](../docs/decisions/0062-versioned-http-package-registry.md) | DONE | The CLI integration test exercises transitive installs, pinned releases, upgrades, vendoring, and offline builds. |
+
 ## Phase 40A.2: Stage2 Comment Preservation — COMPLETE (2026-06-15)
 
 Closes the comment-preservation half of the byte-equal self-format gate for the
@@ -180,12 +189,12 @@ self-hosting blocker (valid code rejected), invisible to the single-file
 | 54 | cross-module resolution for --self-hosted | ADR 0058 | DONE (2026-07-03) | Harness (`stage2CheckPaths`, main.go) reuses the Go ModuleRegistry to discover the import closure and passes the entry + all module paths to the stage2 binary. `check_main.merge_programs` flattens the modules into one Program (cross-module dedup by name, first-seen kept; entry merged verbatim so within-module dups still fire). `check_program_seeded` seeds imported module names so call qualifiers (`shared_lexer.foo()`) resolve; `check_program` is a thin wrapper (empty names) → single-file + tests byte-identical. New `make selfcheck-checker` gate: 9/9 core self-hosting modules match stage1 (not in `make validate` — stage2 is slow on big merges). commit 60415c6. diff-checker still 86/86, 278 checker tests, go test + validate green |
 | 54b | multi-file ERROR-diagnostic parity | ADR 0058 (non-goal) | TODO | Phase 54 achieves VALID-source parity only. On INVALID multi-file input the flat merge diverges from stage1: (1) **wrong path** — a diagnostic in an imported module is reported with the ENTRY's path, not the module's (repro: `import "helper.intent"` with a type error in `helper.bad()` → stage1 `helper.intent:4:5`, stage2 `app.intent:4:5`; line/col are the decl's own but paired with the entry path); (2) **broader visibility** — the flat merge makes all closure types/functions visible everywhere, so a reference valid only because the ENTRY (not the referencing module) imports it is accepted by stage2 but flagged by stage1's per-module import scoping; (3) **dedup masking** — same-named cross-module decls dedup first-seen, so a hypothetical same-name/different-signature collision would mis-resolve (not currently present in the corpus). Real fix: replicate stage1 `checker.CheckAll` — per-module checking with import-scoped symbol tables in topological order, tracking each decl's source module/path (each diagnostic carries its own file). Substantial checker restructuring; the stage2 checker would move from single-Program to a module-registry model. Not needed for the self-hosting milestone (valid source), so deferred. |
 
-## Phase 53: Remaining checker diagnostics (independent gaps) — IN PROGRESS
+## Phase 53: Remaining checker diagnostics (independent gaps) — COMPLETE (2026-07-10)
 
 | # | Task | PRD | Status | Notes |
 |---|------|-----|--------|-------|
 | 53a | generic-entity-instantiation arity | ADR 0056 | DONE (2026-07-03) | A generic constructor call parses as an ex_ident callee with type args baked into the name (`Stack<Int>()` → callee.name == "Stack<Int>"); parse_type splits base + type_args. After the arg-recursion (stage1 order: args then arity), when the base is a generic entity WITH a constructor: no type args → `generic entity 'X' requires type arguments`; wrong count → `entity 'X' expects N type arguments, got M`. Anchored at the callee (= stage1 CallExpr.Pos()), base name in the message. has_constructor guard avoids the generic-arity error when stage1 emits `has no constructor` first. Fixtures use BARE constructor-call statements (a let-binding would make stage1 emit a second `type mismatch` that stage2's Unknown ctor-return can't reproduce). commit TBD. +2 fixtures (diff-checker 86/86), +4 tests (278) |
-| 53 | remaining phase-53 gaps | — | TODO | entity constructor `has no constructor` diagnostic (broader than 53a; also non-generic); extern param/return `unknown type` (0 corpus usage; stage2 parses ExternDecl); trait-method contract parser gap |
+| 53 | remaining phase-53 gaps | — | DONE (2026-07-10) | Entity `has no constructor` and extern type resolution diagnostics, plus trait-method contract parsing. Remaining diagnostics are tracked in Phase 58. |
 
 ## Backlog
 

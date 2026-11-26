@@ -1,0 +1,675 @@
+module compiler_wasmbe version "0.1.0";
+
+import "ir.intent";
+
+// Direct binary emitter for the embedding ABI. Declarations establish function
+// indices before any body is assembled, so calls can refer to later definitions.
+// Values use the same ABI as internal/wasmbe. String literals are UTF-8 offsets
+// into the exported memory and the bare module has no runtime imports.
+
+// The CLI carries each byte as a codepoint in stdout. Float literals use
+// delimiters outside that range so the CLI can encode their IEEE 754 bits
+// with the same decimal conversion as the Go emitter.
+entity WasmBytes {
+    field contents: String;
+    field size: Int;
+
+    constructor() {
+        self.contents = "";
+        self.size = 0;
+    }
+
+    method byte(value: Int) returns Void {
+        self.contents = self.contents + wasm_character(value);
+        self.size = self.size + 1;
+    }
+
+    method append(buffer: WasmBytes) returns Void {
+        self.contents = self.contents + buffer.contents;
+        self.size = self.size + buffer.size;
+    }
+
+    method unsigned(value: Int) returns Void {
+        let mutable remaining: Int = value;
+        while remaining >= 128 {
+            self.byte(128 + remaining % 128);
+            remaining = remaining / 128;
+        }
+        self.byte(remaining);
+    }
+
+    method signed(value: Int) returns Void {
+        let mutable remaining: Int = value;
+        while true {
+            let mutable digit: Int = remaining % 128;
+            if digit < 0 {
+                digit = digit + 128;
+            }
+            remaining = (remaining - digit) / 128;
+            if (remaining == 0 and digit < 64) or (remaining == 0 - 1 and digit >= 64) {
+                self.byte(digit);
+                return;
+            }
+            self.byte(128 + digit);
+        }
+    }
+
+    // Source integers remain exact even when this emitter runs on Node.js.
+    method integer(text: String, value: Int) returns Void {
+        if text == "" {
+            self.signed(value);
+            return;
+        }
+        let mutable digits: String = text;
+        while true {
+            let mutable quotient: String = "";
+            let mutable remainder: Int = 0;
+            let mutable i: Int = 0;
+            while i < len(digits) {
+                let n: Int = remainder * 10 + digits[i].to_codepoint() - 48;
+                let digit: Int = n / 128;
+                if quotient != "" or digit != 0 {
+                    quotient = quotient + wasm_character(digit + 48);
+                }
+                remainder = n % 128;
+                i = i + 1;
+            }
+            if quotient == "" {
+                if remainder < 64 {
+                    self.byte(remainder);
+                    return;
+                }
+                self.byte(128 + remainder);
+                self.byte(0);
+                return;
+            }
+            self.byte(128 + remainder);
+            digits = quotient;
+        }
+    }
+
+    method float(text: String) returns Void {
+        self.contents = self.contents + wasm_character(256) + text + wasm_character(257);
+        self.size = self.size + 8;
+    }
+
+    method utf8(text: String) returns Void {
+        let mutable i: Int = 0;
+        while i < len(text) {
+            let cp: Int = text[i].to_codepoint();
+            if cp <= 127 {
+                self.byte(cp);
+            } else if cp <= 2047 {
+                self.byte(192 + cp / 64);
+                self.byte(128 + cp % 64);
+            } else if cp <= 65535 {
+                self.byte(224 + cp / 4096);
+                self.byte(128 + cp / 64 % 64);
+                self.byte(128 + cp % 64);
+            } else {
+                self.byte(240 + cp / 262144);
+                self.byte(128 + cp / 4096 % 64);
+                self.byte(128 + cp / 64 % 64);
+                self.byte(128 + cp % 64);
+            }
+            i = i + 1;
+        }
+    }
+
+    method payload(buffer: WasmBytes) returns Void {
+        self.unsigned(buffer.size);
+        self.append(buffer);
+    }
+
+    method name(text: String) returns Void {
+        let mutable encoded: WasmBytes = WasmBytes();
+        encoded.utf8(text);
+        self.payload(encoded);
+    }
+
+    method vector(id: Int, count: Int, entries: WasmBytes) returns Void {
+        let mutable body: WasmBytes = WasmBytes();
+        body.unsigned(count);
+        body.append(entries);
+        self.byte(id);
+        self.payload(body);
+    }
+}
+
+function wasm_character(value: Int) returns String {
+    return match char_from_codepoint(value) {
+        Ok(c) => c.to_string(),
+        Err(_) => "",
+    };
+}
+
+function wasm_type(name: String) returns Int {
+    if name == "Float" {
+        return 124;
+    }
+    if name == "Int" or name == "" {
+        return 126;
+    }
+    if name == "Bool" or name == "Char" or name == "String" {
+        return 127;
+    }
+    return 64;
+}
+
+entity WasmEmitter {
+    field functions: Map<String, Int>;
+    field signatures: Map<String, Int>;
+    field types: WasmBytes;
+    field function_types: WasmBytes;
+    field exports: WasmBytes;
+    field bodies: WasmBytes;
+    field data: WasmBytes;
+    field data_count: Int;
+    field data_offset: Int;
+
+    field body: WasmBytes;
+    field locals: Array<Int>;
+    field named_locals: Map<String, Int>;
+    field param_count: Int;
+    field depth: Int;
+    field loop_break: Int;
+    field loop_continue: Int;
+    field problem: String;
+
+    constructor() {
+        self.functions = [];
+        self.signatures = [];
+        self.types = WasmBytes();
+        self.function_types = WasmBytes();
+        self.exports = WasmBytes();
+        self.bodies = WasmBytes();
+        self.data = WasmBytes();
+        self.data_count = 0;
+        self.data_offset = 1024;
+        self.body = WasmBytes();
+        self.locals = [];
+        self.named_locals = [];
+        self.param_count = 0;
+        self.depth = 0;
+        self.loop_break = 0;
+        self.loop_continue = 0;
+        self.problem = "";
+    }
+
+    method signature(f: IrFunction) returns Int {
+        let mutable sig: WasmBytes = WasmBytes();
+        sig.byte(96); // WebAssembly function type tag
+        sig.unsigned(len(f.params));
+        let mutable i: Int = 0;
+        while i < len(f.params) {
+            let ty: Int = wasm_type(f.params[i].param_type.name);
+            if ty == 64 {
+                self.problem = "unsupported bare WebAssembly parameter type " + f.params[i].param_type.name;
+            }
+            sig.byte(ty);
+            i = i + 1;
+        }
+        if f.return_type.name == "Void" {
+            sig.byte(0);
+        } else {
+            let ty: Int = wasm_type(f.return_type.name);
+            if ty == 64 {
+                self.problem = "unsupported bare WebAssembly return type " + f.return_type.name;
+            }
+            sig.byte(1);
+            sig.byte(ty);
+        }
+        let existing: Int = self.signatures.get(sig.contents, 0 - 1);
+        if existing >= 0 {
+            return existing;
+        }
+        let index: Int = len(self.signatures);
+        self.types.append(sig);
+        self.signatures.set(sig.contents, index);
+        return index;
+    }
+
+    method declare(f: IrFunction) returns Void {
+        let index: Int = len(self.functions);
+        if self.functions.contains(f.name) or f.name == "memory" {
+            self.problem = "duplicate bare WebAssembly export " + f.name;
+            return;
+        }
+        let signature_index: Int = self.signature(f);
+        self.function_types.unsigned(signature_index);
+        self.exports.name(f.name);
+        self.exports.byte(0);
+        self.exports.unsigned(index);
+        self.functions.set(f.name, index);
+    }
+
+    method function_body(f: IrFunction) returns Void {
+        self.body = WasmBytes();
+        self.locals = [];
+        self.named_locals = [];
+        self.param_count = len(f.params);
+        let mutable i: Int = 0;
+        while i < len(f.params) {
+            self.named_locals.set(f.params[i].name, i);
+            i = i + 1;
+        }
+        self.statements(f.body);
+        if f.return_type.name != "Void" {
+            if len(f.body) == 0 or f.body[len(f.body) - 1].kind != compiler_ir.irst_return() {
+                self.body.byte(0); // unreachable fallthrough from a resultless control block
+            }
+        }
+        self.body.byte(11);
+        let mutable groups: WasmBytes = WasmBytes();
+        let mutable count: Int = 0;
+        let mutable start: Int = 0;
+        while start < len(self.locals) {
+            let ty: Int = self.locals[start];
+            let mutable end: Int = start + 1;
+            while end < len(self.locals) and self.locals[end] == ty {
+                end = end + 1;
+            }
+            groups.unsigned(end - start);
+            groups.byte(ty);
+            count = count + 1;
+            start = end;
+        }
+        let mutable encoded: WasmBytes = WasmBytes();
+        encoded.unsigned(count);
+        encoded.append(groups);
+        encoded.append(self.body);
+        self.bodies.payload(encoded);
+    }
+
+    method emit() returns String {
+        let mutable wasm: WasmBytes = WasmBytes();
+        wasm.byte(0);
+        wasm.utf8("asm");
+        wasm.byte(1);
+        wasm.byte(0);
+        wasm.byte(0);
+        wasm.byte(0);
+        wasm.vector(1, len(self.signatures), self.types); // type section
+        wasm.vector(3, len(self.functions), self.function_types); // function section
+
+        let mutable memory: WasmBytes = WasmBytes();
+        memory.byte(0); // limits with a minimum only
+        memory.unsigned((self.data_offset + 65535) / 65536);
+        wasm.vector(5, 1, memory); // memory section
+
+        let mutable exports: WasmBytes = WasmBytes();
+        exports.append(self.exports);
+        exports.name("memory");
+        exports.byte(2);
+        exports.byte(0);
+        wasm.vector(7, len(self.functions) + 1, exports); // export section
+        wasm.vector(10, len(self.functions), self.bodies); // code section
+        if self.data_count > 0 {
+            wasm.vector(11, self.data_count, self.data); // data section
+        }
+        return wasm.contents;
+    }
+
+    method address(value: String) returns Void {
+        let mutable payload: WasmBytes = WasmBytes();
+        payload.utf8(value);
+        self.data.byte(0);
+        self.data.byte(65);
+        self.data.signed(self.data_offset);
+        self.data.byte(11);
+        self.data.payload(payload);
+        self.body.byte(65);
+        self.body.signed(self.data_offset);
+        self.data_offset = self.data_offset + payload.size;
+        self.data_count = self.data_count + 1;
+    }
+
+    method local(ty: Int) returns Int {
+        let index: Int = self.param_count + len(self.locals);
+        self.locals.push(ty);
+        return index;
+    }
+
+    method instruction(op: Int, operand: Int) returns Void {
+        let mutable body: WasmBytes = WasmBytes();
+        body.append(self.body);
+        body.byte(op);
+        body.unsigned(operand);
+        self.body = body;
+    }
+
+    method local_get(index: Int) returns Void {
+        self.instruction(32, index);
+    }
+
+    method local_set(index: Int) returns Void {
+        self.instruction(33, index);
+    }
+
+    method copy_locals() returns Map<String, Int> {
+        let mutable bindings: Map<String, Int> = [];
+        let names: Array<String> = self.named_locals.keys();
+        let mutable i: Int = 0;
+        while i < len(names) {
+            let name: String = names[i];
+            let index: Int = self.named_locals.get(name, 0);
+            bindings.set(name, index);
+            i = i + 1;
+        }
+        return bindings;
+    }
+
+    method statements(stmts: Array<IrStmt>) returns Void {
+        let saved_names: Map<String, Int> = self.copy_locals();
+        let mutable i: Int = 0;
+        while i < len(stmts) and self.problem == "" {
+            self.statement(stmts[i]);
+            i = i + 1;
+        }
+        self.named_locals = saved_names;
+    }
+
+    method block(op: Int) returns Void {
+        self.body.byte(op);
+        self.body.byte(64);
+        self.depth = self.depth + 1;
+    }
+
+    method end_block() returns Void {
+        self.body.byte(11);
+        self.depth = self.depth - 1;
+    }
+
+    method guard(e: IrExpr) returns Void {
+        self.expression(e);
+        if e.expr_type.name == "Int" {
+            self.body.byte(167);
+        }
+    }
+
+    method statement(s: IrStmt) returns Void {
+        let kind: Int = s.kind;
+        if kind == compiler_ir.irst_let() {
+            let ty: Int = wasm_type(s.let_type.name);
+            if ty == 64 {
+                self.problem = "unsupported bare WebAssembly local type " + s.let_type.name;
+                return;
+            }
+            let index: Int = self.local(ty);
+            self.expression(s.expr);
+            self.local_set(index);
+            self.named_locals.set(s.name, index);
+        } else if kind == compiler_ir.irst_assign() and s.target.kind == compiler_ir.irex_var() {
+            self.expression(s.expr);
+            self.local_set(self.named_locals.get(s.target.name, 0));
+        } else if kind == compiler_ir.irst_return() {
+            if s.expr.kind != compiler_ir.irex_void() {
+                self.expression(s.expr);
+            }
+            self.body.byte(15);
+        } else if kind == compiler_ir.irst_expr() {
+            self.expression(s.expr);
+            if s.expr.expr_type.name != "Void" and (s.expr.call_kind != compiler_ir.callkind_builtin() or s.expr.name != "print") {
+                self.body.byte(26);
+            }
+        } else if kind == compiler_ir.irst_if() {
+            self.guard(s.expr);
+            self.block(4);
+            self.statements(s.then_body);
+            if len(s.else_body) > 0 {
+                self.body.byte(5);
+                self.statements(s.else_body);
+            }
+            self.end_block();
+        } else if kind == compiler_ir.irst_while() or kind == compiler_ir.irst_for() {
+            self.loop_statement(s);
+        } else if kind == compiler_ir.irst_break() {
+            self.instruction(12, self.depth - self.loop_break);
+        } else if kind == compiler_ir.irst_continue() {
+            self.instruction(12, self.depth - self.loop_continue);
+        } else {
+            self.problem = "unsupported statement in a bare WebAssembly function";
+        }
+    }
+
+    method loop_statement(s: IrStmt) returns Void {
+        let range: Bool = s.kind == compiler_ir.irst_for();
+        let saved_break: Int = self.loop_break;
+        let saved_continue: Int = self.loop_continue;
+        let saved_names: Map<String, Int> = self.copy_locals();
+        let mutable index: Int = 0;
+        let mutable bound: Int = 0;
+        if range {
+            if s.expr.kind != compiler_ir.irex_range() {
+                self.problem = "bare WebAssembly for loops require a range";
+                return;
+            }
+            index = self.local(126);
+            self.expression(s.expr.children[0]);
+            self.local_set(index);
+            bound = self.local(126);
+            self.expression(s.expr.children[1]);
+            self.local_set(bound);
+            self.named_locals.set(s.name, index);
+        }
+        self.block(2);
+        self.loop_break = self.depth;
+        self.block(3);
+        self.loop_continue = self.depth;
+        if range {
+            self.local_get(index);
+            self.local_get(bound);
+            self.body.byte(89);
+        } else {
+            self.guard(s.expr);
+            self.body.byte(69);
+        }
+        self.instruction(13, 1);
+        if range {
+            // A continue branches to the increment after this block.
+            self.block(2);
+            self.loop_continue = self.depth;
+        }
+        self.statements(s.then_body);
+        if range {
+            self.end_block();
+            self.local_get(index);
+            self.body.byte(66);
+            self.body.byte(1);
+            self.body.byte(124);
+            self.local_set(index);
+        }
+        self.instruction(12, 0);
+        self.end_block();
+        self.end_block();
+        self.loop_break = saved_break;
+        self.loop_continue = saved_continue;
+        self.named_locals = saved_names;
+    }
+
+    method expression(e: IrExpr) returns Void {
+        let kind: Int = e.kind;
+        if kind == compiler_ir.irex_int() {
+            self.body.byte(66);
+            self.body.integer(e.str_value, e.int_value);
+        } else if kind == compiler_ir.irex_float() {
+            self.body.byte(68);
+            self.body.float(e.str_value);
+        } else if kind == compiler_ir.irex_char() {
+            self.body.byte(65);
+            self.body.signed(e.int_value);
+        } else if kind == compiler_ir.irex_bool() {
+            self.body.byte(65);
+            if e.bool_value {
+                self.body.byte(1);
+            } else {
+                self.body.byte(0);
+            }
+        } else if kind == compiler_ir.irex_string() {
+            self.address(e.str_value[1..len(e.str_value) - 1]);
+        } else if kind == compiler_ir.irex_var() {
+            let local_index: Int = self.named_locals.get(e.name, 0 - 1);
+            if local_index < 0 {
+                self.problem = "unknown bare WebAssembly local " + e.name;
+                return;
+            }
+            self.local_get(local_index);
+        } else if kind == compiler_ir.irex_binary() {
+            self.binary_expression(e);
+        } else if kind == compiler_ir.irex_unary() {
+            self.expression(e.children[0]);
+            if e.name == "not" {
+                self.body.byte(69);
+            } else {
+                self.negate(e.children[0].expr_type.name);
+            }
+        } else if kind == compiler_ir.irex_call() {
+            self.call(e);
+        } else if kind == compiler_ir.irex_forall() or kind == compiler_ir.irex_exists() {
+            self.body.byte(65);
+            self.body.byte(1);
+        } else {
+            self.problem = "unsupported expression in a bare WebAssembly function";
+        }
+    }
+
+    method binary_expression(e: IrExpr) returns Void {
+        self.expression(e.children[0]);
+        if e.name == "and" or e.name == "or" {
+            // A result-typed if leaves the Bool on the stack. The right side
+            // executes only when the left side does not determine the result.
+            self.body.byte(4);
+            self.body.byte(127);
+            if e.name == "and" {
+                self.expression(e.children[1]);
+                self.body.byte(5);
+                self.body.byte(65);
+                self.body.byte(0);
+            } else {
+                self.body.byte(65);
+                self.body.byte(1);
+                self.body.byte(5);
+                self.expression(e.children[1]);
+            }
+            self.body.byte(11);
+            return;
+        }
+        let op: Int = wasm_binary_operator(e.name, e.children[0].expr_type.name);
+        if op < 0 {
+            self.problem = "unsupported bare WebAssembly operator " + e.name;
+            return;
+        }
+        self.expression(e.children[1]);
+        self.body.byte(op);
+    }
+
+    method negate(ty: String) returns Void {
+        let index: Int = self.local(wasm_type(ty));
+        self.local_set(index);
+        if ty == "Float" {
+            self.body.byte(68);
+            self.body.float("0");
+            self.local_get(index);
+            self.body.byte(161);
+        } else {
+            self.body.byte(66);
+            self.body.byte(0);
+            self.local_get(index);
+            self.body.byte(125);
+        }
+    }
+
+    method call(e: IrExpr) returns Void {
+        if e.call_kind == compiler_ir.callkind_builtin() and e.name == "print" {
+            if len(e.children) > 0 {
+                self.expression(e.children[0]);
+                self.body.byte(26);
+            }
+            return;
+        }
+        let index: Int = self.functions.get(e.name, 0 - 1);
+        if e.call_kind != compiler_ir.callkind_function() or index < 0 {
+            self.problem = "unsupported bare WebAssembly call " + e.name;
+            return;
+        }
+        let mutable i: Int = 0;
+        while i < len(e.children) {
+            self.expression(e.children[i]);
+            i = i + 1;
+        }
+        self.instruction(16, index);
+    }
+}
+
+function wasm_binary_operator(op: String, ty: String) returns Int {
+    if ty == "Float" {
+        if op == "+" { return 160; }
+        if op == "-" { return 161; }
+        if op == "*" { return 162; }
+        if op == "/" { return 163; }
+        if op == "==" { return 97; }
+        if op == "!=" { return 98; }
+        if op == "<" { return 99; }
+        if op == ">" { return 100; }
+        if op == "<=" { return 101; }
+        if op == ">=" { return 102; }
+    } else if ty == "Bool" or ty == "Char" {
+        if op == "==" { return 70; }
+        if op == "!=" { return 71; }
+        if op == "<" { return 72; }
+        if op == ">" { return 74; }
+        if op == "<=" { return 76; }
+        if op == ">=" { return 78; }
+    } else if ty == "Int" or ty == "" {
+        if op == "+" { return 124; }
+        if op == "-" { return 125; }
+        if op == "*" { return 126; }
+        if op == "/" { return 127; }
+        if op == "%" { return 129; }
+        if op == "==" { return 81; }
+        if op == "!=" { return 82; }
+        if op == "<" { return 83; }
+        if op == ">" { return 85; }
+        if op == "<=" { return 87; }
+        if op == ">=" { return 89; }
+    }
+    return 0 - 1;
+}
+
+public function generate_wasm(modules: Array<IrModule>) returns Result<String, String> {
+    let mutable emitter: WasmEmitter = WasmEmitter();
+    let mutable i: Int = 0;
+    while i < len(modules) {
+        let m: IrModule = modules[i];
+        if len(m.tests) > 0 {
+            return Err("test declarations are not supported in a bare WebAssembly module");
+        }
+        if len(m.impls) > 0 {
+            return Err("impl blocks are not supported in a bare WebAssembly module");
+        }
+        let mutable j: Int = 0;
+        while j < len(m.functions) {
+            emitter.declare(m.functions[j]);
+            if emitter.problem != "" {
+                return Err(emitter.problem);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < len(modules) {
+        let m: IrModule = modules[i];
+        let mutable j: Int = 0;
+        while j < len(m.functions) {
+            emitter.function_body(m.functions[j]);
+            if emitter.problem != "" {
+                return Err(emitter.problem);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return Ok(emitter.emit());
+}

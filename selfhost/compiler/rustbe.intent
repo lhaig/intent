@@ -29,13 +29,20 @@ module compiler_rustbe version "0.1.0";
 
 import "ir.intent";
 
+function contract_macro(strip: Bool) returns String {
+    if strip {
+        return "debug_assert!";
+    }
+    return "assert!";
+}
+
 // generate — an IR Module to Rust source. Mirrors Generate for the trivial
 // subset: header, then functions, then tests (each followed by a blank line).
 // The module's function table is threaded down as the call-site borrow registry.
 // Entities/enums/traits/impls/intents and the use-statement post-processing
 // (HashMap/reqwest/tokio) land with their construct slices.
-public function generate(m: IrModule) returns String {
-    let body: String = generate_module_body(m, m.functions, true);
+public function generate(m: IrModule, strip: Bool) returns String {
+    let body: String = generate_module_body(m, m.functions, true, contract_macro(strip));
     let mutable out: String = "// Generated Rust code from Intent\n";
     out = out + "#![allow(unused_parens, unused_variables, unused_mut, dead_code, private_interfaces)]\n";
     // Inject the HashMap use when the module actually uses a Map type (mirrors stage1's
@@ -85,7 +92,7 @@ public function generate(m: IrModule) returns String {
 // order (names already mangled at lowering), under the multi-file header, injecting the
 // HashMap use once if any module needs it. Cross-module calls resolve against the
 // global function table (every module's mangled functions).
-public function generate_all(prog: IrProgram) returns String {
+public function generate_all(prog: IrProgram, strip: Bool) returns String {
     let mutable funcs: Array<IrFunction> = compiler_ir.empty_ir_function_array();
     let mutable mi: Int = 0;
     while mi < len(prog.modules) {
@@ -97,10 +104,11 @@ public function generate_all(prog: IrProgram) returns String {
         }
         mi = mi + 1;
     }
+    let assertion: String = contract_macro(strip);
     let mutable body: String = "";
     let mutable k: Int = 0;
     while k < len(prog.modules) {
-        body = body + generate_module_body(prog.modules[k], funcs, false);
+        body = body + generate_module_body(prog.modules[k], funcs, false, assertion);
         k = k + 1;
     }
     let mutable out: String = "// Generated Rust code from Intent (multi-file)\n";
@@ -174,11 +182,11 @@ public function generate_all(prog: IrProgram) returns String {
 // a blank line. `funcs` is the function table for cross-call param-borrow / arity
 // lookups: the module's own functions in single-file, or ALL modules' (mangled)
 // functions in multi-file so cross-module calls resolve. Shared by generate/generate_all.
-public function generate_module_body(m: IrModule, funcs: Array<IrFunction>, emit_intents: Bool) returns String {
+public function generate_module_body(m: IrModule, funcs: Array<IrFunction>, emit_intents: Bool, assertion: String) returns String {
     let mutable body: String = "";
     let mutable eei: Int = 0;
     while eei < len(m.entities) {
-        body = body + generate_entity(m.entities[eei], funcs);
+        body = body + generate_entity(m.entities[eei], funcs, assertion);
         body = body + "\n";
         eei = eei + 1;
     }
@@ -196,13 +204,13 @@ public function generate_module_body(m: IrModule, funcs: Array<IrFunction>, emit
     }
     let mutable imi: Int = 0;
     while imi < len(m.impls) {
-        body = body + generate_impl_block(m.impls[imi], m.entities, funcs);
+        body = body + generate_impl_block(m.impls[imi], m.entities, funcs, assertion);
         body = body + "\n";
         imi = imi + 1;
     }
     let mutable fi: Int = 0;
     while fi < len(m.functions) {
-        body = body + generate_function(m.functions[fi], funcs);
+        body = body + generate_function(m.functions[fi], funcs, assertion);
         body = body + "\n";
         fi = fi + 1;
     }
@@ -536,7 +544,7 @@ public function generate_enum(en: IrEnum) returns String {
 // an `impl` block holding `__check_invariants` (if any invariants), the constructor
 // (if any), and the methods, each member followed by a blank line. Braces via
 // lbrace()/rbrace().
-public function generate_entity(e: IrEntity, funcs: Array<IrFunction>) returns String {
+public function generate_entity(e: IrEntity, funcs: Array<IrFunction>, assertion: String) returns String {
     let mutable out: String = "#[derive(Clone, Debug)]\n";
     out = out + "struct " + e.name + " " + lbrace() + "\n";
     let mutable fi: Int = 0;
@@ -552,19 +560,19 @@ public function generate_entity(e: IrEntity, funcs: Array<IrFunction>) returns S
         out = out + "    fn __check_invariants(&self) " + lbrace() + "\n";
         let mutable ivi: Int = 0;
         while ivi < len(e.invariants) {
-            out = out + "        assert!(" + generate_expr(e.invariants[ivi].expr, funcs) + ", \"Invariant failed: " + escape_rust_string(e.invariants[ivi].raw_text) + "\");\n";
+            out = out + "        " + assertion + "(" + generate_expr(e.invariants[ivi].expr, funcs) + ", \"Invariant failed: " + escape_rust_string(e.invariants[ivi].raw_text) + "\");\n";
             ivi = ivi + 1;
         }
         out = out + "    " + rbrace() + "\n";
         out = out + "\n";
     }
     if e.has_constructor {
-        out = out + generate_constructor(e, funcs);
+        out = out + generate_constructor(e, funcs, assertion);
         out = out + "\n";
     }
     let mutable mi: Int = 0;
     while mi < len(e.methods) {
-        out = out + generate_method(e, e.methods[mi], funcs, false);
+        out = out + generate_method(e, e.methods[mi], funcs, false, assertion);
         out = out + "\n";
         mi = mi + 1;
     }
@@ -603,12 +611,12 @@ public function generate_trait(t: IrTrait) returns String {
 // generate_impl_block — mirrors generateImplBlock: `impl Trait for Entity { ... }`,
 // each method emitted with an always-`&mut self` receiver (in_impl=true). The entity
 // is looked up (by name) for invariant checks; a missing one uses an empty entity.
-public function generate_impl_block(ib: IrImplBlock, entities: Array<IrEntity>, funcs: Array<IrFunction>) returns String {
+public function generate_impl_block(ib: IrImplBlock, entities: Array<IrEntity>, funcs: Array<IrFunction>, assertion: String) returns String {
     let e: IrEntity = find_ir_entity(entities, ib.entity_name);
     let mutable out: String = "impl " + ib.trait_name + " for " + ib.entity_name + " " + lbrace() + "\n";
     let mutable mi: Int = 0;
     while mi < len(ib.methods) {
-        out = out + generate_method(e, ib.methods[mi], funcs, true);
+        out = out + generate_method(e, ib.methods[mi], funcs, true, assertion);
         out = out + "\n";
         mi = mi + 1;
     }
@@ -633,7 +641,7 @@ function find_ir_entity(entities: Array<IrEntity>, name: String) returns IrEntit
 // requires asserts, a struct literal (direct `__self.field = expr` inits hoisted,
 // other fields defaulted), the non-init body statements, ensures asserts (self is
 // __self here — set during lowering), the invariant check, and `__self`.
-public function generate_constructor(e: IrEntity, funcs: Array<IrFunction>) returns String {
+public function generate_constructor(e: IrEntity, funcs: Array<IrFunction>, assertion: String) returns String {
     let c: IrFunction = e.constructor_fn;
     let mutated: Array<String> = collect_mutated_vars(c.body);
     let mutable out: String = "    fn new(";
@@ -648,7 +656,7 @@ public function generate_constructor(e: IrEntity, funcs: Array<IrFunction>) retu
     out = out + ") -> " + e.name + " " + lbrace() + "\n";
     let mutable ri: Int = 0;
     while ri < len(c.requires_clauses) {
-        out = out + "        assert!(" + generate_expr(c.requires_clauses[ri].expr, funcs) + ", \"Precondition failed: " + escape_rust_string(c.requires_clauses[ri].raw_text) + "\");\n";
+        out = out + "        " + assertion + "(" + generate_expr(c.requires_clauses[ri].expr, funcs) + ", \"Precondition failed: " + escape_rust_string(c.requires_clauses[ri].raw_text) + "\");\n";
         ri = ri + 1;
     }
     out = out + "        let mut __self = " + e.name + " " + lbrace() + "\n";
@@ -666,7 +674,7 @@ public function generate_constructor(e: IrEntity, funcs: Array<IrFunction>) retu
     out = out + generate_ctor_body_rest(c.body, funcs, mutated, compiler_ir.empty_string_array_ir());
     let mutable ei: Int = 0;
     while ei < len(c.ensures_clauses) {
-        out = out + "        assert!(" + generate_expr(c.ensures_clauses[ei].expr, funcs) + ", \"Postcondition failed: " + escape_rust_string(c.ensures_clauses[ei].raw_text) + "\");\n";
+        out = out + "        " + assertion + "(" + generate_expr(c.ensures_clauses[ei].expr, funcs) + ", \"Postcondition failed: " + escape_rust_string(c.ensures_clauses[ei].raw_text) + "\");\n";
         ei = ei + 1;
     }
     if len(e.invariants) > 0 {
@@ -772,7 +780,7 @@ public function default_value(t: IrType) returns String {
 // generate_method — mirrors generateMethod: `&self`/`&mut self` per method_mutates_self,
 // old captures, requires, a labeled `'body:` block (non-Void with ensures/invariants)
 // or plain body, ensures, and the invariant check. Braces via lbrace()/rbrace().
-public function generate_method(e: IrEntity, m: IrFunction, funcs: Array<IrFunction>, in_impl: Bool) returns String {
+public function generate_method(e: IrEntity, m: IrFunction, funcs: Array<IrFunction>, in_impl: Bool, assertion: String) returns String {
     let mutated: Array<String> = collect_mutated_vars(m.body);
     // Impl-block methods always take `&mut self` (to match the trait declaration);
     // a plain entity method uses `&self` when it does not mutate self.
@@ -801,7 +809,7 @@ public function generate_method(e: IrEntity, m: IrFunction, funcs: Array<IrFunct
     }
     let mutable ri: Int = 0;
     while ri < len(m.requires_clauses) {
-        out = out + "        assert!(" + generate_expr(m.requires_clauses[ri].expr, funcs) + ", \"Precondition failed: " + escape_rust_string(m.requires_clauses[ri].raw_text) + "\");\n";
+        out = out + "        " + assertion + "(" + generate_expr(m.requires_clauses[ri].expr, funcs) + ", \"Precondition failed: " + escape_rust_string(m.requires_clauses[ri].raw_text) + "\");\n";
         ri = ri + 1;
     }
     let has_inv: Bool = len(e.invariants) > 0;
@@ -810,14 +818,14 @@ public function generate_method(e: IrEntity, m: IrFunction, funcs: Array<IrFunct
         out = out + "        let __result: " + map_type(m.return_type) + " = 'body: " + lbrace() + "\n";
         out = out + generate_stmts(m.body, 3, true, funcs, mutated, compiler_ir.empty_string_array_ir());
         out = out + "        " + rbrace() + ";\n";
-        out = out + generate_method_ensures(m, funcs);
+        out = out + generate_method_ensures(m, funcs, assertion);
         if has_inv {
             out = out + "        self.__check_invariants();\n";
         }
         out = out + "        __result\n";
     } else {
         out = out + generate_stmts(m.body, 2, false, funcs, mutated, compiler_ir.empty_string_array_ir());
-        out = out + generate_method_ensures(m, funcs);
+        out = out + generate_method_ensures(m, funcs, assertion);
         if has_inv {
             out = out + "        self.__check_invariants();\n";
         }
@@ -828,11 +836,11 @@ public function generate_method(e: IrEntity, m: IrFunction, funcs: Array<IrFunct
 
 // generate_method_ensures — the ensures asserts at level 2 (shared by the labeled
 // and plain method paths).
-function generate_method_ensures(m: IrFunction, funcs: Array<IrFunction>) returns String {
+function generate_method_ensures(m: IrFunction, funcs: Array<IrFunction>, assertion: String) returns String {
     let mutable out: String = "";
     let mutable ei: Int = 0;
     while ei < len(m.ensures_clauses) {
-        out = out + "        assert!(" + generate_expr(m.ensures_clauses[ei].expr, funcs) + ", \"Postcondition failed: " + escape_rust_string(m.ensures_clauses[ei].raw_text) + "\");\n";
+        out = out + "        " + assertion + "(" + generate_expr(m.ensures_clauses[ei].expr, funcs) + ", \"Postcondition failed: " + escape_rust_string(m.ensures_clauses[ei].raw_text) + "\");\n";
         ei = ei + 1;
     }
     return out;
@@ -1044,7 +1052,7 @@ function trim_both_underscores(s: String) returns String {
 // a non-Void return) or the plain body followed by any ensures asserts. Array/Map
 // params are emitted by reference (`&Vec`/`&HashMap`), matching the call-site
 // borrow. Deferred: async (tokio); old() in ensures; --strip-contracts.
-public function generate_function(f: IrFunction, funcs: Array<IrFunction>) returns String {
+public function generate_function(f: IrFunction, funcs: Array<IrFunction>, assertion: String) returns String {
     let mutated: Array<String> = collect_mutated_vars(f.body);
     // An async function is emitted `async fn`; the async entry also gets the
     // `#[tokio::main]` wrapper that `.await`s __intent_main (mirrors generateFunction).
@@ -1084,17 +1092,17 @@ public function generate_function(f: IrFunction, funcs: Array<IrFunction>) retur
         i = i + 1;
     }
     sig = sig + ") -> " + ret_ty + " " + lbrace() + "\n";
-    sig = sig + generate_contracts(f.requires_clauses, "Precondition failed: ", funcs);
+    sig = sig + generate_contracts(f.requires_clauses, "Precondition failed: ", funcs, assertion);
     let needs_labeled: Bool = len(f.ensures_clauses) > 0 and f.return_type.name != "Void";
     if needs_labeled {
         sig = sig + "    let __result: " + ret_ty + " = 'body: " + lbrace() + "\n";
         sig = sig + generate_stmts(f.body, 2, true, funcs, mutated, array_param_names(f));
         sig = sig + "    " + rbrace() + ";\n";
-        sig = sig + generate_contracts(f.ensures_clauses, "Postcondition failed: ", funcs);
+        sig = sig + generate_contracts(f.ensures_clauses, "Postcondition failed: ", funcs, assertion);
         sig = sig + "    __result\n";
     } else {
         sig = sig + generate_stmts(f.body, 1, false, funcs, mutated, array_param_names(f));
-        sig = sig + generate_contracts(f.ensures_clauses, "Postcondition failed: ", funcs);
+        sig = sig + generate_contracts(f.ensures_clauses, "Postcondition failed: ", funcs, assertion);
     }
     sig = sig + rbrace() + "\n";
     return sig;
@@ -1102,7 +1110,7 @@ public function generate_function(f: IrFunction, funcs: Array<IrFunction>) retur
 
 // generate_contracts — one `assert!(PRED, "PREFIX<raw>");` per clause at the
 // function-body indent (level 1). Mirrors the requires / ensures assert emission.
-// Uses assert! (not debug_assert!); --strip-contracts parity is a later concern.
+// The caller selects the macro according to --strip-contracts.
 // escape_rust_string — escape a contract's raw text for embedding in the assert message
 // string literal (mirror stage1's escapeRustString): backslash, double-quote, newline,
 // tab. Char-by-char so a `\` maps before the char it would otherwise escape.
@@ -1133,11 +1141,11 @@ public function escape_rust_string(s: String) returns String {
     return out;
 }
 
-public function generate_contracts(clauses: Array<IrContract>, prefix: String, funcs: Array<IrFunction>) returns String {
+public function generate_contracts(clauses: Array<IrContract>, prefix: String, funcs: Array<IrFunction>, assertion: String) returns String {
     let mutable out: String = "";
     let mutable i: Int = 0;
     while i < len(clauses) {
-        out = out + "    assert!(" + generate_expr(clauses[i].expr, funcs) + ", \"" + prefix + escape_rust_string(clauses[i].raw_text) + "\");\n";
+        out = out + "    " + assertion + "(" + generate_expr(clauses[i].expr, funcs) + ", \"" + prefix + escape_rust_string(clauses[i].raw_text) + "\");\n";
         i = i + 1;
     }
     return out;
@@ -1459,6 +1467,9 @@ public function generate_for(s: IrStmt, level: Int, in_labeled: Bool, funcs: Arr
 // receiver.method(args). Unsupported kinds fail loudly.
 public function generate_expr(e: IrExpr, funcs: Array<IrFunction>) returns String {
     if e.kind == compiler_ir.irex_int() {
+        if e.str_value != "" {
+            return e.str_value + "i64";
+        }
         return e.int_value.to_string() + "i64";
     }
     if e.kind == compiler_ir.irex_float() {

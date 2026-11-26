@@ -1,0 +1,23 @@
+module ck_extern_unbridgeable version "1.0.0";
+
+enum State {
+    Ready,
+}
+
+entity Secret {
+}
+
+entity Item<T> {
+}
+
+entity Array {
+}
+
+extern function bridge(key: Map<String, Int>, action: Fn() -> Int, values: Array<Option<Secret>>) returns Result<Int, State>
+    from "bridge::call";
+
+extern function valid(values: Array<Option<Int>>) returns Result<Int, String>
+    from "bridge::valid";
+
+extern function bad_arity(value: Array<Item<Int, Int>>) returns Char
+    from "bridge::bad_arity";

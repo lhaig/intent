@@ -43,8 +43,15 @@ func validateCacheName(s string) error {
 	return nil
 }
 
-// NewPackageCache creates a new PackageCache with the default cache directory.
+// NewPackageCache creates a cache rooted at INTENT_PACKAGE_CACHE or ~/.intent/cache.
 func NewPackageCache() (*PackageCache, error) {
+	if path := os.Getenv("INTENT_PACKAGE_CACHE"); path != "" {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolve INTENT_PACKAGE_CACHE: %w", err)
+		}
+		return &PackageCache{CacheDir: abs}, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get home directory: %w", err)

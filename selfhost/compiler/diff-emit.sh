@@ -3,7 +3,7 @@
 # selfhost/compiler/diff-emit.sh — Phase 55 / ADR 0059 byte-equal emit gate.
 #
 # The compiler counterpart to diff-checker / selfcheck-formatter: for each corpus
-# file, verify the stage2 (Intent) compiler emits Rust BYTE-EQUAL with stage1:
+# file, verify the stage2 (Intent) compiler emits a byte-equal artifact with stage1:
 #
 #     intentc build --emit <f>                 (stage1, Go backend -> <base>.rs)
 #     intentc build --emit --self-hosted <f>   (stage2, Intent -> <base>.rs)
@@ -17,19 +17,26 @@
 # lower_all/generate_all: the Go harness (stage2CompilePaths) passes the import
 # closure in topological order and the stage2 binary lowers+emits all modules.
 #
-# Both emits write <base>.rs into the current directory, so each file is emitted
+# Both emits write into the current directory, so each file is emitted
 # in its own temp dir (stage1 output moved aside before the stage2 run). The
 # stage2 compiler binary is built once and passed via INTENT_STAGE2_COMPILE so
 # the emits can run from a temp cwd (keeping the repo root clean).
 #
-# Usage:  ./selfhost/compiler/diff-emit.sh   (from anywhere)
-#         make diff-emit
+# Usage:  ./selfhost/compiler/diff-emit.sh [rust|js|wasm] (from anywhere)
+#         make diff-emit, make diff-emit-js, or make diff-emit-wasm
 #
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 INTENTC="$ROOT/intentc"
+TARGET=${1:-rust}
+case "$TARGET" in
+  rust) EXT=rs ;;
+  js) EXT=js ;;
+  wasm) EXT=wasm ;;
+  *) echo "Invalid emit target: $TARGET" >&2; exit 2 ;;
+esac
 
 if [ ! -x "$INTENTC" ]; then
   echo "intentc not built; running make build..." >&2
@@ -78,6 +85,22 @@ CORPUS=(
   "selfhost/compiler/emit-fixtures/quantifiers.intent"
   "selfhost/compiler/emit-fixtures/try_op.intent"
 )
+if [ "$TARGET" = js ]; then
+  CORPUS+=("examples/packages/app_pkg/main.intent" "examples/attractor/llm.intent")
+elif [ "$TARGET" = wasm ]; then
+  CORPUS=(
+    "examples/multi_file/main.intent"
+    "examples/multi_file/math.intent"
+    "selfhost/compiler/emit-fixtures/binops.intent"
+    "selfhost/compiler/emit-fixtures/control_flow.intent"
+    "selfhost/compiler/emit-fixtures/functions.intent"
+    "selfhost/compiler/emit-fixtures/generic_fn.intent"
+    "selfhost/compiler/emit-fixtures/let_locals.intent"
+    "selfhost/compiler/emit-fixtures/strings.intent"
+    "selfhost/compiler/emit-fixtures/unary.intent"
+    "selfhost/compiler/emit-fixtures/wasm_exports.intent"
+  )
+fi
 
 # Build the stage2 compiler binary once; reuse it across corpus files.
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/intent-diff-emit.XXXXXX")
@@ -98,27 +121,31 @@ pass=0
 for f in "${CORPUS[@]}"; do
   base=$(basename "$f" .intent)
   work=$(mktemp -d "${TMPDIR:-/tmp}/intent-emit-$base.XXXXXX")
-  # stage1 emit -> <base>.rs, moved aside.
-  if ! ( cd "$work" && "$INTENTC" build --emit "$ROOT/$f" ) >/dev/null 2>&1 || [ ! -f "$work/$base.rs" ]; then
+  output="$work/$base.$EXT"
+  if ! ( cd "$work" && "$INTENTC" build --target "$TARGET" --emit "$ROOT/$f" ) >/dev/null 2>&1 || [ ! -f "$output" ]; then
     printf '%-32s %s\n' "$f" "STAGE1-EMIT-ERR"
     fail=1
     rm -rf "$work"
     continue
   fi
-  mv "$work/$base.rs" "$work/stage1.rs"
-  # stage2 emit -> <base>.rs (uses the prebuilt binary via INTENT_STAGE2_COMPILE).
-  if ! ( cd "$work" && "$INTENTC" build --emit --self-hosted "$ROOT/$f" ) >/dev/null 2>&1 || [ ! -f "$work/$base.rs" ]; then
+  mv "$output" "$work/stage1.$EXT"
+  if ! ( cd "$work" && "$INTENTC" build --target "$TARGET" --emit --self-hosted "$ROOT/$f" ) >/dev/null 2>&1 || [ ! -f "$output" ]; then
     printf '%-32s %s\n' "$f" "STAGE2-EMIT-ERR"
     fail=1
     rm -rf "$work"
     continue
   fi
-  if diff -q "$work/stage1.rs" "$work/$base.rs" >/dev/null; then
-    printf '%-32s %s\n' "$f" "EQUAL"
-    pass=$((pass + 1))
+  if cmp -s "$work/stage1.$EXT" "$output"; then
+    if [ "$TARGET" = wasm ] && ! node -e 'new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]))' "$output"; then
+      printf '%-32s %s\n' "$f" "INVALID-WASM"
+      fail=1
+    else
+      printf '%-32s %s\n' "$f" "EQUAL"
+      pass=$((pass + 1))
+    fi
   else
     printf '%-32s %s\n' "$f" "DIVERGE"
-    diff "$work/stage1.rs" "$work/$base.rs" | head -30
+    diff "$work/stage1.$EXT" "$output" | head -30
     fail=1
   fi
   rm -rf "$work"

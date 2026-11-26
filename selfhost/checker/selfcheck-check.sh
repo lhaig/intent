@@ -48,6 +48,8 @@ MODULES=(
   "selfhost/formatter/main.intent"
   "selfhost/compiler/ir.intent"
   "selfhost/compiler/lower.intent"
+  "selfhost/compiler/jsbe.intent"
+  "selfhost/compiler/wasmbe.intent"
   "selfhost/compiler/rustbe.intent"
   "selfhost/compiler/compile_main.intent"
 )

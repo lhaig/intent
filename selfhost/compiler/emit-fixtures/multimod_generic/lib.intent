@@ -14,6 +14,14 @@ public entity Pair<T> {
     }
 }
 
+public entity Cell<T> {
+    field value: T;
+
+    constructor(value: T) {
+        self.value = value;
+    }
+}
+
 public function make_int_pair(a: Int, b: Int) returns Pair<Int> {
     return Pair<Int>(a, b);
 }

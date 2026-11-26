@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,10 +10,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lhaig/intent/internal/backend"
+	"github.com/lhaig/intent/internal/checker"
 	"github.com/lhaig/intent/internal/compiler"
 	"github.com/lhaig/intent/internal/formatter"
 	"github.com/lhaig/intent/internal/linter"
@@ -27,7 +30,7 @@ var version = "dev"
 const usage = `intentc - The Intent language compiler
 
 Usage:
-  intentc build [--target <target>] [--emit] [--self-hosted] <file.intent>
+  intentc build [--target <target>] [--emit] [--self-hosted] [--wasi] <file.intent>
                                                                Compile to binary or source
   intentc check [--self-hosted] <file.intent>                  Parse and type-check only
   intentc verify <file.intent>                                 Verify contracts using Z3 SMT solver
@@ -39,6 +42,7 @@ Usage:
   intentc pkg init                                             Create intent.toml from module declarations
   intentc pkg add <name> <version>                             Add dependency with version constraint
   intentc pkg add <name> --path <dir>                          Add local path dependency
+  intentc pkg add <name> --registry <url> <version>            Add registry dependency
   intentc pkg remove <name>                                    Remove dependency from manifest
   intentc pkg install                                          Resolve and cache all dependencies
   intentc pkg list                                             Show dependency tree
@@ -47,13 +51,16 @@ Usage:
 Options:
   --target <target>   Target platform: rust (default), js, wasm
   --emit              Output generated source instead of building a binary
-  --self-hosted       With --emit: route through the stage2 (Intent) compiler
-                      (ADR 0059). Rust target only; single-file for now.
+  --self-hosted       Use the Intent-written compiler for Rust source (--emit),
+                      JavaScript, or WebAssembly.
+  --wasi              With --target wasm: build a WASI preview 1 command
+                      (requires Rust's wasm32-wasip1 target).
   --emit-rust         (deprecated) Same as --emit with --target rust
   --strip-contracts   Drop runtime contract checks from emitted output
                       (Phase 22 / ADR 0033). Rust: assert! -> debug_assert!,
                       compiled out by cargo's release profile. JS: contract
-                      throw-on-violation lines omitted. WASM: no effect.
+                      throw-on-violation lines omitted. WASI follows Rust.
+                      Bare WebAssembly: no effect.
                       User-written assert(...) in test bodies is unaffected.
 
 Targets:
@@ -133,6 +140,7 @@ func main() {
 func handleBuild(args []string) {
 	emit := false
 	selfHosted := false
+	wasi := false
 	target := "rust"
 	var filePath string
 	opts := backend.BuildOptions{}
@@ -148,6 +156,8 @@ func handleBuild(args []string) {
 			emit = true
 		case "--self-hosted":
 			selfHosted = true
+		case "--wasi":
+			wasi = true
 		case "--strip-contracts":
 			opts.StripContracts = true
 		case "--target":
@@ -174,6 +184,13 @@ func handleBuild(args []string) {
 		fmt.Fprintln(os.Stderr, "Error: no input file specified")
 		os.Exit(1)
 	}
+	if wasi {
+		if target != "wasm" {
+			fmt.Fprintln(os.Stderr, "Error: --wasi requires --target wasm")
+			os.Exit(1)
+		}
+		target = compiler.WASITarget
+	}
 
 	// Phase 22 / ADR 0033: surface the safety trade in CI logs.
 	if opts.StripContracts {
@@ -189,13 +206,10 @@ func handleBuild(args []string) {
 
 	baseName := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
 
-	// Phase 55 / ADR 0059: --emit --self-hosted routes through the stage2
-	// (Intent) compiler instead of the Go backend. The stage2 binary prints the
-	// generated source to stdout; strip the single trailing newline print()
-	// appends and write <base>.rs, byte-equal with stage1 `intentc build --emit`.
-	if emit && selfHosted {
-		if target != "rust" {
-			fmt.Fprintln(os.Stderr, "Error: --self-hosted emit currently supports only --target rust")
+	if selfHosted && (emit || target != "rust") {
+		paths, err := stage2CompilePaths(filePath, isMulti)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
 			os.Exit(1)
 		}
 		binPath, err := stage2CompilerBinary()
@@ -203,19 +217,47 @@ func handleBuild(args []string) {
 			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
 			os.Exit(1)
 		}
-		stdout, exitCode, err := runStage2Checker(binPath, stage2CompilePaths(filePath))
+		var flags []string
+		ext := ".rs"
+		switch target {
+		case "js":
+			flags = append(flags, "--js")
+			ext = ".js"
+		case "wasm":
+			flags = append(flags, "--wasm")
+		case compiler.WASITarget:
+			flags = append(flags, "--wasi")
+		}
+		if opts.StripContracts {
+			flags = append(flags, "--strip-contracts")
+		}
+		cmd := exec.Command(binPath, append(flags, paths...)...)
+		cmd.Stderr = os.Stderr
+		stdout, err := cmd.Output()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+			if len(stdout) > 0 {
+				fmt.Fprint(os.Stderr, string(stdout))
+			} else {
+				fmt.Fprintf(os.Stderr, "Error running the self-hosted compiler: %s\n", err)
+			}
 			os.Exit(1)
 		}
-		if exitCode != 0 {
-			// compile_main reports usage / read / parse errors on stdout, exit 1.
-			fmt.Fprint(os.Stderr, stdout)
-			os.Exit(1)
+		output := strings.TrimSuffix(string(stdout), "\n")
+		if target == "wasm" || target == compiler.WASITarget {
+			var err error
+			if target == "wasm" {
+				err = compiler.WriteSelfHostedWasm(output, baseName)
+			} else {
+				err = compiler.BuildWASIFromRust(output, baseName)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+				os.Exit(1)
+			}
+			return
 		}
-		rust := strings.TrimSuffix(stdout, "\n")
-		outPath := baseName + ".rs"
-		if werr := os.WriteFile(outPath, []byte(rust), 0644); werr != nil {
+		outPath := baseName + ext
+		if werr := os.WriteFile(outPath, []byte(output), 0644); werr != nil {
 			fmt.Fprintf(os.Stderr, "Error writing %s: %s\n", outPath, werr)
 			os.Exit(1)
 		}
@@ -295,7 +337,7 @@ func handleCheck(args []string) {
 			fmt.Fprintf(os.Stderr, "stage2 checker: %s\n", err)
 			os.Exit(1)
 		}
-		stdout, exitCode, err := runStage2Checker(binPath, stage2CheckPaths(filePath))
+		stdout, exitCode, err := runStage2Checker(binPath, stage2CheckArgs(filePath))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s\n", err)
 			os.Exit(1)
@@ -1008,19 +1050,10 @@ func stage2LinterBinary() (string, error) {
 	return cachePath, nil
 }
 
-// runStage2Checker runs the prebuilt stage2 checker binary on filePath and
-// returns its stdout and exit code. Unlike runStage2Linter, a non-zero exit
-// does NOT mean an error in running the binary — it means the checker found
-// semantic errors. The caller distinguishes exit 0 (clean) from exit 1 (diags).
-// stage2CheckPaths returns the argument list for the stage2 checker binary: the
-// entry file first (its path is used for diagnostic output), followed by its
-// transitive import closure for multi-file programs. Stage1 resolves imports via
-// CheckProject/CheckAll; the stage2 checker is a single-Program checker, so the
-// harness discovers the closure here (reusing the module registry) and passes
-// every module's path — check_main merges their declarations so cross-module
-// types and call qualifiers resolve. Single-file programs (or any discovery
-// failure) fall back to the entry alone, preserving the original behaviour.
-func stage2CheckPaths(entryPath string) []string {
+// stage2CheckArgs passes the entry first and its dependencies in topological
+// order, then appends module import bindings for multi-file checks. The
+// checker resolves exported declarations itself from the bound modules.
+func stage2CheckArgs(entryPath string) []string {
 	paths := []string{entryPath}
 	isMulti, err := compiler.IsMultiFile(entryPath)
 	if err != nil || !isMulti {
@@ -1039,20 +1072,40 @@ func stage2CheckPaths(entryPath string) []string {
 		return paths
 	}
 	entryAbs, _ := filepath.Abs(entryPath)
+	indices := map[string]int{entryAbs: 0}
 	for _, p := range sorted {
 		if pAbs, aerr := filepath.Abs(p); aerr == nil && pAbs == entryAbs {
 			continue // entry is passed first, above; don't parse it twice
 		}
+		indices[p] = len(paths)
 		paths = append(paths, p)
 	}
-	return paths
+	if len(paths) == 1 {
+		return paths
+	}
+	paths[0] = entryAbs
+	bindings := checker.ModuleImportPaths(registry.AllModules(), sorted, registry.PackageDirs())
+	args := append(paths, "--imports")
+	for _, source := range sorted {
+		var aliases []string
+		for alias := range bindings[source] {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases)
+		for _, alias := range aliases {
+			for _, target := range bindings[source][alias] {
+				args = append(args, strconv.Itoa(indices[source]), alias, strconv.Itoa(indices[target]))
+			}
+		}
+	}
+	return args
 }
 
 // stage2CompilePaths returns the argument list for the stage2 compiler binary:
 // the entry file's transitive import closure in TOPOLOGICAL order (dependencies
 // first, entry LAST). This mirrors stage1's ir.LowerAll, which treats the last
 // sorted path as the program entry and emits modules in that order. Contrast
-// stage2CheckPaths, which passes the entry FIRST (its path drives diagnostics);
+// stage2CheckArgs, which passes the entry FIRST (its path drives diagnostics);
 // emit ordering is output-significant, so the order differs deliberately.
 //
 // When the entry is multi-file (has imports OR is a package member with intent.toml —
@@ -1060,27 +1113,29 @@ func stage2CheckPaths(entryPath string) []string {
 // binary uses the multi-file path (GenerateAll: "(multi-file)" header, intent blocks
 // omitted) even when the closure is a SINGLE module (a lone package/project member).
 // This matches stage1's EmitProjectToTarget, which runs for any IsMultiFile entry.
-// A true single-file program (or any discovery failure) falls back to the entry alone.
-func stage2CompilePaths(entryPath string) []string {
-	isMulti, err := compiler.IsMultiFile(entryPath)
-	if err != nil || !isMulti {
-		return []string{entryPath}
+func stage2CompilePaths(entryPath string, isMulti bool) ([]string, error) {
+	if !isMulti {
+		return []string{entryPath}, nil
 	}
 	registry, err := compiler.NewModuleRegistry(entryPath)
 	if err != nil {
-		return []string{entryPath}
+		return nil, err
 	}
 	depDiag, err := registry.DiscoverDependencies()
-	if err != nil || (depDiag != nil && depDiag.HasErrors()) {
-		return []string{entryPath}
+	if err != nil {
+		return nil, err
+	}
+	if depDiag.HasErrors() {
+		return nil, fmt.Errorf("discovery errors:\n%s", depDiag.Format(entryPath))
 	}
 	sorted, err := registry.TopologicalSort()
-	if err != nil || len(sorted) == 0 {
-		return []string{entryPath}
+	if err != nil {
+		return nil, err
 	}
-	return append([]string{"--multi"}, sorted...)
+	return append([]string{"--multi"}, sorted...), nil
 }
 
+// runStage2Checker runs a stage2 tool and preserves its stdout and exit code.
 func runStage2Checker(binaryPath string, filePaths []string) (stdout string, exitCode int, err error) {
 	cmd := exec.Command(binaryPath, filePaths...)
 	var outBuf, errBuf strings.Builder
@@ -1306,6 +1361,7 @@ const pkgUsage = `Usage:
   intentc pkg init                            Create intent.toml from module declarations
   intentc pkg add <name> <version>            Add dependency with version constraint
   intentc pkg add <name> --git <url> <ver>    Add git-source dependency (ADR 0039)
+  intentc pkg add <name> --registry <url> <ver>  Add registry dependency
   intentc pkg add <name> --path <dir>         Add local path dependency
   intentc pkg remove <name>                   Remove dependency from manifest
   intentc pkg install [--refresh]             Resolve, fetch, and write intent.lock
@@ -1473,6 +1529,22 @@ func handlePkgAdd(args []string) {
 				os.Exit(1)
 			}
 			dep.Path = args[i]
+		case "--registry", "--git":
+			flag := args[i]
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				fmt.Fprintf(os.Stderr, "Error: %s requires a URL\n", flag)
+				os.Exit(1)
+			}
+			value := &dep.Registry
+			if flag == "--git" {
+				value = &dep.Git
+			}
+			if *value != "" {
+				fmt.Fprintf(os.Stderr, "Error: duplicate %s argument\n", flag)
+				os.Exit(1)
+			}
+			i++
+			*value = args[i]
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				fmt.Fprintf(os.Stderr, "Error: unknown option: %s\n", args[i])
@@ -1494,6 +1566,11 @@ func handlePkgAdd(args []string) {
 
 	if dep.Version != "" && dep.Path != "" {
 		fmt.Fprintln(os.Stderr, "Error: cannot specify both a version and --path")
+		os.Exit(1)
+	}
+
+	if err := dep.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
 		os.Exit(1)
 	}
 
@@ -1612,6 +1689,12 @@ func handlePkgInstall(args []string) {
 		fmt.Println("No dependencies to install.")
 		return
 	}
+	lockPath := filepath.Join(manifestDir, "intent.lock")
+	locked, err := compiler.ReadLockfile(lockPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "Error reading lockfile: %s\n", err)
+		os.Exit(1)
+	}
 
 	cache, err := compiler.NewPackageCache()
 	if err != nil {
@@ -1623,12 +1706,17 @@ func handlePkgInstall(args []string) {
 			fmt.Fprintf(os.Stderr, "Error refreshing cache: %s\n", err)
 			os.Exit(1)
 		}
+		if err := cache.RefreshRegistry(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error refreshing registry cache: %s\n", err)
+			os.Exit(1)
+		}
 	}
 
 	loader := &compiler.GitFsLoader{
 		Fetcher: compiler.GitFetcher{},
 		Cache:   cache,
 		Root:    manifestDir,
+		Locked:  locked,
 	}
 	rs, err := (&compiler.Resolver{Loader: loader}).Resolve(m, manifestDir)
 	if err != nil {
@@ -1636,8 +1724,11 @@ func handlePkgInstall(args []string) {
 		os.Exit(1)
 	}
 
-	// Checksum each git-source package from its cached tree.
+	// Checksum each remote package from its cached tree.
 	checksumOf := func(p compiler.LockedPackage) (string, error) {
+		if p.IsRegistry() {
+			return cache.RegistryPackageChecksum(p)
+		}
 		if !strings.HasPrefix(p.Source, "git+") {
 			return "", nil
 		}
@@ -1663,7 +1754,6 @@ func handlePkgInstall(args []string) {
 		fmt.Fprintf(os.Stderr, "Error computing lockfile: %s\n", err)
 		os.Exit(1)
 	}
-	lockPath := filepath.Join(manifestDir, "intent.lock")
 	if err := compiler.WriteLockfile(lockPath, lock); err != nil {
 		fmt.Fprintf(os.Stderr, "Error writing %s: %s\n", lockPath, err)
 		os.Exit(1)
@@ -1720,8 +1810,8 @@ func handlePkgUpgrade(args []string) {
 		fmt.Fprintf(os.Stderr, "Error: %s is not a declared dependency\n", name)
 		os.Exit(1)
 	}
-	if !dep.IsGit() {
-		fmt.Fprintf(os.Stderr, "Error: only git dependencies can be upgraded; %s is %s\n", name, dependencyKind(dep))
+	if !dep.IsGit() && !dep.IsRegistry() {
+		fmt.Fprintf(os.Stderr, "Error: only git and registry dependencies can be upgraded; %s is %s\n", name, dependencyKind(dep))
 		os.Exit(1)
 	}
 
@@ -1730,41 +1820,44 @@ func handlePkgUpgrade(args []string) {
 		fmt.Fprintf(os.Stderr, "Error: current version %q is not a valid semver: %s\n", dep.Version, err)
 		os.Exit(1)
 	}
-	tags, err := compiler.GitFetcher{}.ListTags(dep.Git)
+	picked, found, err := newerPackageVersion(name, dep, curr, allowMajor)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error listing tags for %s: %s\n", dep.Git, err)
+		fmt.Fprintf(os.Stderr, "Error listing versions for %s: %s\n", name, err)
 		os.Exit(1)
-	}
-	if len(tags) == 0 {
-		fmt.Fprintf(os.Stderr, "Error: %s has no semver tags\n", dep.Git)
-		os.Exit(1)
-	}
-	var picked compiler.Tag
-	found := false
-	for _, t := range tags {
-		if !allowMajor && t.Version.Major != curr.Major {
-			continue
-		}
-		if t.Version.Compare(curr) <= 0 {
-			continue
-		}
-		if !found || t.Version.Compare(picked.Version) > 0 {
-			picked = t
-			found = true
-		}
 	}
 	if !found {
-		fmt.Fprintf(os.Stderr, "Nothing to upgrade — %s is already at the latest %s tag.\n", name, upgradeScope(allowMajor))
+		fmt.Fprintf(os.Stderr, "Nothing to upgrade — %s is already at the latest %s.\n", name, upgradeScope(allowMajor))
 		return
 	}
 
-	dep.Version = picked.Version.String()
+	dep.Version = picked.String()
 	m.Dependencies[name] = dep
 	if err := compiler.WriteManifest(filepath.Join(manifestDir, "intent.toml"), m); err != nil {
 		fmt.Fprintf(os.Stderr, "Error writing intent.toml: %s\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Bumped %s to %s. Run `intentc pkg install` to refresh the lockfile.\n", name, picked.Version.String())
+	fmt.Printf("Bumped %s to %s. Run `intentc pkg install` to refresh the lockfile.\n", name, picked)
+}
+
+func newerPackageVersion(name string, dep compiler.DependencySpec, current compiler.Version, allowMajor bool) (compiler.Version, bool, error) {
+	if dep.IsRegistry() {
+		version, found, err := compiler.LatestRegistryVersion(dep.Registry, name, current, allowMajor)
+		return version, found && version.Compare(current) > 0, err
+	}
+	tags, err := (compiler.GitFetcher{}).ListTags(dep.Git)
+	if err != nil {
+		return compiler.Version{}, false, err
+	}
+	if len(tags) == 0 {
+		return compiler.Version{}, false, fmt.Errorf("%s has no semver tags", dep.Git)
+	}
+	chosen := current
+	for _, tag := range tags {
+		if (allowMajor || tag.Version.Major == current.Major) && tag.Version.Compare(chosen) > 0 {
+			chosen = tag.Version
+		}
+	}
+	return chosen, chosen != current, nil
 }
 
 func dependencyKind(d compiler.DependencySpec) string {
@@ -1773,6 +1866,8 @@ func dependencyKind(d compiler.DependencySpec) string {
 		return "a path dependency"
 	case d.IsGit():
 		return "a git dependency"
+	case d.IsRegistry():
+		return "a registry dependency"
 	default:
 		return "a bare-version dependency"
 	}
@@ -1813,42 +1908,77 @@ func handlePkgVendor(args []string) {
 	}
 
 	vendorDir := filepath.Join(manifestDir, "vendor")
-	if err := os.RemoveAll(vendorDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Error wiping vendor dir: %s\n", err)
+	vendored, err := vendorPackages(vendorDir, cache, lock.Packages)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error vendoring packages: %s\n", err)
 		os.Exit(1)
 	}
-	if err := os.MkdirAll(vendorDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating vendor dir: %s\n", err)
-		os.Exit(1)
-	}
+	fmt.Printf("Vendored %d package(s) to %s\n", vendored, vendorDir)
+}
 
-	for _, p := range lock.Packages {
-		if !strings.HasPrefix(p.Source, "git+") {
-			continue // skip path deps; they already live where they live
-		}
-		gitURL := strings.TrimPrefix(p.Source, "git+")
-		host, owner, repo, err := compiler.ParseGitURL(gitURL)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %s: %s\n", p.Name, err)
-			os.Exit(1)
-		}
-		src, err := cache.GitCachePath(host, owner, repo, p.Rev)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %s: %s\n", p.Name, err)
-			os.Exit(1)
-		}
-		if _, err := os.Stat(src); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %s@%s not in cache (run `intentc pkg install`).\n", p.Name, p.Version.String())
-			os.Exit(1)
-		}
-		dest := filepath.Join(vendorDir, fmt.Sprintf("%s-%s", p.Name, p.Version.String()))
-		if err := copyTree(src, dest); err != nil {
-			fmt.Fprintf(os.Stderr, "Error copying %s: %s\n", p.Name, err)
-			os.Exit(1)
-		}
-		fmt.Printf("  vendored %s@%s\n", p.Name, p.Version.String())
+func vendorPackages(vendorDir string, cache *compiler.PackageCache, packages []compiler.LockedPackage) (int, error) {
+	work, err := os.MkdirTemp(filepath.Dir(vendorDir), ".intent-vendor-")
+	if err != nil {
+		return 0, err
 	}
-	fmt.Printf("Vendored %d package(s) to %s\n", len(lock.Packages), vendorDir)
+	defer func() {
+		if work != "" {
+			os.RemoveAll(work)
+		}
+	}()
+	staged := filepath.Join(work, "next")
+	if err := os.Mkdir(staged, 0755); err != nil {
+		return 0, err
+	}
+	var installed []string
+	for _, p := range packages {
+		if !strings.HasPrefix(p.Source, "git+") && !p.IsRegistry() {
+			continue
+		}
+		label := p.Name + "-" + p.Version.String()
+		if !filepath.IsLocal(label) || filepath.Base(label) != label || strings.ContainsAny(label, "\\:") {
+			return 0, fmt.Errorf("invalid package name %q in lockfile", p.Name)
+		}
+		source, err := lockedPackageDir(cache, p)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", label, err)
+		}
+		if err := copyTree(source, filepath.Join(staged, label)); err != nil {
+			return 0, fmt.Errorf("%s: %w", label, err)
+		}
+		installed = append(installed, p.Name+"@"+p.Version.String())
+	}
+	backup := filepath.Join(work, "previous")
+	moved := false
+	if err := os.Rename(vendorDir, backup); err == nil {
+		moved = true
+	} else if !os.IsNotExist(err) {
+		return 0, err
+	}
+	if err := os.Rename(staged, vendorDir); err != nil {
+		if moved {
+			if restoreErr := os.Rename(backup, vendorDir); restoreErr != nil {
+				work = ""
+				return 0, fmt.Errorf("replace vendor directory: %w; previous contents are at %s: %v", err, backup, restoreErr)
+			}
+		}
+		return 0, err
+	}
+	for _, label := range installed {
+		fmt.Printf("  vendored %s\n", label)
+	}
+	return len(installed), nil
+}
+
+func lockedPackageDir(cache *compiler.PackageCache, p compiler.LockedPackage) (string, error) {
+	if p.IsRegistry() {
+		return cache.RegistryPackageDir(p)
+	}
+	host, owner, repo, err := compiler.ParseGitURL(strings.TrimPrefix(p.Source, "git+"))
+	if err != nil {
+		return "", err
+	}
+	return cache.GitCachePath(host, owner, repo, p.Rev)
 }
 
 func copyTree(src, dest string) error {
@@ -1887,10 +2017,16 @@ func handlePkgList() {
 	}
 
 	visited := map[string]bool{m.Package.Name: true}
-	printDeps(m.Dependencies, "", ".", visited)
+	locked := make(map[string]compiler.LockedPackage)
+	if lock, err := compiler.ReadLockfile("intent.lock"); err == nil {
+		for _, p := range lock.Packages {
+			locked[p.Name] = p
+		}
+	}
+	printDeps(m.Dependencies, "", ".", visited, locked)
 }
 
-func printDeps(deps map[string]compiler.DependencySpec, indent string, baseDir string, visited map[string]bool) {
+func printDeps(deps map[string]compiler.DependencySpec, indent, baseDir string, visited map[string]bool, locked map[string]compiler.LockedPackage) {
 	names := sortedKeys(deps)
 	for i, name := range names {
 		dep := deps[name]
@@ -1913,12 +2049,37 @@ func printDeps(deps map[string]compiler.DependencySpec, indent string, baseDir s
 			}
 			sub, err := compiler.LoadManifest(resolvedPath)
 			if err == nil && len(sub.Dependencies) > 0 {
-				printDeps(sub.Dependencies, childIndent, resolvedPath, visited)
+				printDeps(sub.Dependencies, childIndent, resolvedPath, visited, locked)
 			}
+		} else if p, ok := locked[name]; dep.IsRegistry() && ok && p.Source == compiler.CanonicalSource(dep) {
+			fmt.Printf("%s%s%s %s (registry)\n", indent, connector, name, p.Version)
+			if visited[name] {
+				fmt.Printf("%s(already listed)\n", childIndent)
+				continue
+			}
+			visited[name] = true
+			printDeps(lockedDependencies(p, locked), childIndent, baseDir, visited, locked)
 		} else {
 			fmt.Printf("%s%s%s %s\n", indent, connector, name, dep.Version)
 		}
 	}
+}
+
+func lockedDependencies(p compiler.LockedPackage, locked map[string]compiler.LockedPackage) map[string]compiler.DependencySpec {
+	deps := make(map[string]compiler.DependencySpec)
+	for _, ref := range p.Dependencies {
+		name, version, ok := strings.Cut(ref, " ")
+		if !ok {
+			continue
+		}
+		dep := compiler.DependencySpec{Version: version}
+		child := locked[name]
+		if child.IsRegistry() {
+			dep.Registry = strings.TrimPrefix(child.Source, "registry+")
+		}
+		deps[name] = dep
+	}
+	return deps
 }
 
 func sortedKeys(m map[string]compiler.DependencySpec) []string {

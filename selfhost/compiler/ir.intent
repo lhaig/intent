@@ -190,11 +190,13 @@ public entity IrType {
     field name: String;
     field type_args: Array<IrType>;
     field fn_param_count: Int;
+    field source_name: String;
 
     constructor(name: String, type_args: Array<IrType>, fn_param_count: Int) {
         self.name = name;
         self.type_args = type_args;
         self.fn_param_count = fn_param_count;
+        self.source_name = "";
     }
 }
 
@@ -250,6 +252,7 @@ public entity IrExpr {
     field name: String;
     field children: Array<IrExpr>;
     field expr_type: IrType;
+    field entity_equality: Bool;
     field call_kind: Int;
     field enum_name: String;
     field lambda_params: Array<IrParam>;
@@ -268,6 +271,7 @@ public entity IrExpr {
         self.name = name;
         self.children = children;
         self.expr_type = expr_type;
+        self.entity_equality = false;
         self.call_kind = callkind_function();
         self.enum_name = "";
         self.lambda_params = empty_ir_param_array();

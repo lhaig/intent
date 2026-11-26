@@ -1,0 +1,5 @@
+module package_functions version "1.0.0";
+
+public function Callable() returns Int {
+    return 1;
+}

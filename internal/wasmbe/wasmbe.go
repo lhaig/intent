@@ -3,6 +3,7 @@
 package wasmbe
 
 import (
+	"maps"
 	"strconv"
 
 	"github.com/lhaig/intent/internal/checker"
@@ -12,9 +13,7 @@ import (
 
 // Generate produces a WASM binary module from a single IR module.
 func Generate(mod *ir.Module) []byte {
-	g := newGenerator()
-	g.addModule(mod)
-	return g.emit()
+	return GenerateAll(&ir.Program{Modules: []*ir.Module{mod}})
 }
 
 // GenerateAll produces a WASM binary module from a multi-module program.
@@ -22,6 +21,9 @@ func GenerateAll(prog *ir.Program) []byte {
 	g := newGenerator()
 	for _, mod := range prog.Modules {
 		g.addModule(mod)
+	}
+	for _, declaration := range g.declarations {
+		g.compileFunction(declaration)
 	}
 	return g.emit()
 }
@@ -32,25 +34,23 @@ type funcSig struct {
 	results []byte // value types
 }
 
-// localVar tracks a local variable in a WASM function.
-type localVar struct {
-	name  string
-	vtype byte
+type functionDeclaration struct {
+	function *ir.Function
+	prefix   string
 }
 
 // generator builds a WASM binary module.
 type generator struct {
-	types     []funcSig       // type section entries
-	typeCache map[string]int  // sig string -> type index
-	funcs     []int           // function section: type index per function
-	exports   []wasmExport    // export section entries
-	codes     [][]byte        // code section: encoded function bodies
-	funcIndex map[string]int  // function name -> function index
-	dataSegs  []dataSeg       // data section entries
-	dataOff   int             // next free offset in linear memory
-	entryFunc string          // entry function name
-	isEntry   bool            // whether this module has an entry point
-	mangledFn map[string]bool // track mangled function names for multi-module
+	types        []funcSig      // type section entries
+	typeCache    map[string]int // sig string -> type index
+	funcs        []int          // function section: type index per function
+	exports      []wasmExport   // export section entries
+	codes        [][]byte       // code section: encoded function bodies
+	funcIndex    map[string]int // exported function name -> function index
+	funcOrigins  map[string]int // unqualified imported function name -> function index
+	declarations []functionDeclaration
+	dataSegs     []dataSeg // data section entries
+	dataOff      int       // next free offset in linear memory
 }
 
 type wasmExport struct {
@@ -66,10 +66,10 @@ type dataSeg struct {
 
 func newGenerator() *generator {
 	return &generator{
-		typeCache: make(map[string]int),
-		funcIndex: make(map[string]int),
-		mangledFn: make(map[string]bool),
-		dataOff:   1024, // start data after a 1KB stack area
+		typeCache:   make(map[string]int),
+		funcIndex:   make(map[string]int),
+		funcOrigins: make(map[string]int),
+		dataOff:     1024, // start data after a 1KB stack area
 	}
 }
 
@@ -115,10 +115,6 @@ func typeForIR(t *checker.Type) byte {
 
 // addModule adds all functions from a module to the generator.
 func (g *generator) addModule(mod *ir.Module) {
-	if mod.IsEntry {
-		g.isEntry = true
-	}
-
 	prefix := ""
 	if !mod.IsEntry {
 		prefix = mod.Name + "_"
@@ -126,11 +122,16 @@ func (g *generator) addModule(mod *ir.Module) {
 
 	for _, fn := range mod.Functions {
 		name := prefix + fn.Name
-		if fn.IsEntry {
+		if fn.IsEntry || fn.IsSpecialization {
 			name = fn.Name
-			g.entryFunc = name
 		}
-		g.addFunction(name, fn)
+		if _, exists := g.funcIndex[name]; fn.IsSpecialization && exists {
+			continue
+		}
+		if _, exists := g.funcOrigins[fn.Name]; prefix != "" && !exists {
+			g.funcOrigins[fn.Name] = len(g.funcs)
+		}
+		g.addFunction(name, prefix, fn)
 	}
 
 	// Trait declarations are pure interface definitions; nothing to emit.
@@ -154,13 +155,13 @@ func (g *generator) addModule(mod *ir.Module) {
 			}
 			// Mangle: EntityName_MethodName, with the optional module prefix.
 			mangledName := prefix + impl.EntityName + "_" + method.Name
-			g.addFunction(mangledName, fn)
+			g.addFunction(mangledName, prefix, fn)
 		}
 	}
 }
 
-// addFunction compiles a single IR function to WASM.
-func (g *generator) addFunction(name string, fn *ir.Function) {
+// addFunction registers a function's index before any bodies are emitted.
+func (g *generator) addFunction(name, prefix string, fn *ir.Function) {
 	// Build parameter types
 	var paramTypes []byte
 	for _, p := range fn.Params {
@@ -183,11 +184,15 @@ func (g *generator) addFunction(name string, fn *ir.Function) {
 
 	// Export the function
 	g.exports = append(g.exports, wasmExport{name: name, kind: exportFunc, index: fidx})
+	g.declarations = append(g.declarations, functionDeclaration{function: fn, prefix: prefix})
+}
 
-	// Compile function body
+func (g *generator) compileFunction(declaration functionDeclaration) {
+	fn := declaration.function
 	fc := &funcCompiler{
 		gen:        g,
 		fn:         fn,
+		prefix:     declaration.prefix,
 		localCount: len(fn.Params),
 		localMap:   make(map[string]int),
 		blockDepth: 0,
@@ -257,11 +262,11 @@ func (g *generator) emitFunctionSection() []byte {
 }
 
 func (g *generator) emitMemorySection() []byte {
-	// One memory with initial size of 1 page (64KB), no max
+	// One memory with enough 64 KiB pages for the static data, no max.
 	var contents []byte
-	// limits: flags=0 (no max), min=1
+	// limits: flags=0 (no max), followed by the minimum page count
 	contents = append(contents, 0x00) // no max flag
-	contents = append(contents, encodeLEB128U(1)...)
+	contents = append(contents, encodeLEB128U(uint64((g.dataOff+65535)/65536))...)
 	body := encodeVector(1, contents)
 	return encodeSection(sectionMemory, body)
 }
@@ -324,6 +329,7 @@ func (g *generator) addStringData(s string) (int, int) {
 type funcCompiler struct {
 	gen        *generator
 	fn         *ir.Function
+	prefix     string
 	localCount int
 	localMap   map[string]int
 	extraTypes []byte // additional local types beyond parameters
@@ -332,15 +338,6 @@ type funcCompiler struct {
 	// Track break/continue labels (block depth at loop entry)
 	loopBreakDepth    int
 	loopContinueDepth int
-}
-
-// allocLocal allocates a new local variable and returns its index.
-func (fc *funcCompiler) allocLocal(name string, vtype byte) int {
-	idx := fc.localCount
-	fc.localCount++
-	fc.localMap[name] = idx
-	fc.extraTypes = append(fc.extraTypes, vtype)
-	return idx
 }
 
 // allocAnon allocates an anonymous local variable.
@@ -354,8 +351,18 @@ func (fc *funcCompiler) allocAnon(vtype byte) int {
 // compileBody compiles the function body and returns the encoded function body bytes.
 func (fc *funcCompiler) compileBody() []byte {
 	// Compile statements
-	for _, stmt := range fc.fn.Body {
-		fc.compileStmt(stmt)
+	fc.compileStmts(fc.fn.Body)
+	if fc.fn.ReturnType != nil && fc.fn.ReturnType.Name != "Void" {
+		body := fc.fn.Body
+		var tailReturns bool
+		if len(body) > 0 {
+			_, tailReturns = body[len(body)-1].(*ir.ReturnStmt)
+		}
+		if !tailReturns {
+			// A void-typed control block supplies no value at the function's
+			// end, even when every branch returns. Mark that edge as unreachable.
+			fc.body = append(fc.body, opUnreachable)
+		}
 	}
 
 	// Ensure body ends with end opcode
@@ -406,6 +413,14 @@ func compactLocals(types []byte) []localGroup {
 
 // --- Statement compilation ---
 
+func (fc *funcCompiler) compileStmts(statements []ir.Stmt) {
+	savedLocals := maps.Clone(fc.localMap)
+	for _, statement := range statements {
+		fc.compileStmt(statement)
+	}
+	fc.localMap = savedLocals
+}
+
 func (fc *funcCompiler) compileStmt(stmt ir.Stmt) {
 	switch s := stmt.(type) {
 	case *ir.LetStmt:
@@ -441,8 +456,9 @@ func (fc *funcCompiler) compileStmt(stmt ir.Stmt) {
 
 func (fc *funcCompiler) compileLetStmt(s *ir.LetStmt) {
 	vtype := typeForIR(s.Type)
-	idx := fc.allocLocal(s.Name, vtype)
+	idx := fc.allocAnon(vtype)
 	fc.compileExpr(s.Value)
+	fc.localMap[s.Name] = idx
 	fc.body = append(fc.body, opLocalSet)
 	fc.body = append(fc.body, encodeLEB128U(uint64(idx))...)
 }
@@ -483,15 +499,11 @@ func (fc *funcCompiler) compileIfStmt(s *ir.IfStmt) {
 	fc.body = append(fc.body, blockVoid)
 	fc.blockDepth++
 
-	for _, stmt := range s.Then {
-		fc.compileStmt(stmt)
-	}
+	fc.compileStmts(s.Then)
 
 	if len(s.Else) > 0 {
 		fc.body = append(fc.body, opElse)
-		for _, stmt := range s.Else {
-			fc.compileStmt(stmt)
-		}
+		fc.compileStmts(s.Else)
 	}
 
 	fc.body = append(fc.body, opEnd)
@@ -530,9 +542,7 @@ func (fc *funcCompiler) compileWhileStmt(s *ir.WhileStmt) {
 	fc.body = append(fc.body, encodeLEB128U(1)...)
 
 	// Body
-	for _, stmt := range s.Body {
-		fc.compileStmt(stmt)
-	}
+	fc.compileStmts(s.Body)
 
 	// Branch back to loop start
 	fc.body = append(fc.body, opBr)
@@ -558,7 +568,7 @@ func (fc *funcCompiler) compileForInStmt(s *ir.ForInStmt) {
 
 func (fc *funcCompiler) compileForRange(varName string, r *ir.RangeExpr, body []ir.Stmt) {
 	// Allocate loop variable
-	iterIdx := fc.allocLocal(varName, valI64)
+	iterIdx := fc.allocAnon(valI64)
 
 	// Initialize: iter = start
 	fc.compileExpr(r.Start)
@@ -570,6 +580,8 @@ func (fc *funcCompiler) compileForRange(varName string, r *ir.RangeExpr, body []
 	fc.compileExpr(r.End)
 	fc.body = append(fc.body, opLocalSet)
 	fc.body = append(fc.body, encodeLEB128U(uint64(endIdx))...)
+	savedLocals := maps.Clone(fc.localMap)
+	fc.localMap[varName] = iterIdx
 
 	savedBreak := fc.loopBreakDepth
 	savedContinue := fc.loopContinueDepth
@@ -584,7 +596,6 @@ func (fc *funcCompiler) compileForRange(varName string, r *ir.RangeExpr, body []
 	fc.body = append(fc.body, opLoop)
 	fc.body = append(fc.body, blockVoid)
 	fc.blockDepth++
-	fc.loopContinueDepth = fc.blockDepth
 
 	// Check: iter < end
 	fc.body = append(fc.body, opLocalGet)
@@ -595,10 +606,13 @@ func (fc *funcCompiler) compileForRange(varName string, r *ir.RangeExpr, body []
 	fc.body = append(fc.body, opBrIf)
 	fc.body = append(fc.body, encodeLEB128U(1)...) // break
 
-	// Body
-	for _, stmt := range body {
-		fc.compileStmt(stmt)
-	}
+	// Continue branches to the increment, immediately after the body block.
+	fc.body = append(fc.body, opBlock, blockVoid)
+	fc.blockDepth++
+	fc.loopContinueDepth = fc.blockDepth
+	fc.compileStmts(body)
+	fc.body = append(fc.body, opEnd)
+	fc.blockDepth--
 
 	// Increment: iter = iter + 1
 	fc.body = append(fc.body, opLocalGet)
@@ -620,6 +634,7 @@ func (fc *funcCompiler) compileForRange(varName string, r *ir.RangeExpr, body []
 
 	fc.loopBreakDepth = savedBreak
 	fc.loopContinueDepth = savedContinue
+	fc.localMap = savedLocals
 }
 
 // --- Expression compilation ---
@@ -760,84 +775,52 @@ func (fc *funcCompiler) compileExpr(expr ir.Expr) {
 
 func (fc *funcCompiler) compileBinaryExpr(e *ir.BinaryExpr) {
 	fc.compileExpr(e.Left)
+	if e.Op == lexer.AND || e.Op == lexer.OR {
+		fc.body = append(fc.body, opIf, valI32)
+		if e.Op == lexer.AND {
+			fc.compileExpr(e.Right)
+			fc.body = append(fc.body, opElse, opI32Const, 0)
+		} else {
+			fc.body = append(fc.body, opI32Const, 1, opElse)
+			fc.compileExpr(e.Right)
+		}
+		fc.body = append(fc.body, opEnd)
+		return
+	}
 	fc.compileExpr(e.Right)
 
-	leftType := e.Left.ExprType()
-	isFloat := leftType != nil && leftType.Name == "Float"
-	isBool := leftType != nil && leftType.Name == "Bool"
-
-	switch e.Op {
-	case lexer.PLUS:
-		if isFloat {
-			fc.body = append(fc.body, opF64Add)
-		} else {
-			fc.body = append(fc.body, opI64Add)
-		}
-	case lexer.MINUS:
-		if isFloat {
-			fc.body = append(fc.body, opF64Sub)
-		} else {
-			fc.body = append(fc.body, opI64Sub)
-		}
-	case lexer.STAR:
-		if isFloat {
-			fc.body = append(fc.body, opF64Mul)
-		} else {
-			fc.body = append(fc.body, opI64Mul)
-		}
-	case lexer.SLASH:
-		if isFloat {
-			fc.body = append(fc.body, opF64Div)
-		} else {
-			fc.body = append(fc.body, opI64DivS)
-		}
-	case lexer.PERCENT:
-		fc.body = append(fc.body, opI64RemS)
-	case lexer.EQ:
-		if isFloat {
-			fc.body = append(fc.body, opF64Eq)
-		} else if isBool {
-			fc.body = append(fc.body, opI32Eq)
-		} else {
-			fc.body = append(fc.body, opI64Eq)
-		}
-	case lexer.NEQ:
-		if isFloat {
-			fc.body = append(fc.body, opF64Ne)
-		} else if isBool {
-			fc.body = append(fc.body, opI32Ne)
-		} else {
-			fc.body = append(fc.body, opI64Ne)
-		}
-	case lexer.LT:
-		if isFloat {
-			fc.body = append(fc.body, opF64Lt)
-		} else {
-			fc.body = append(fc.body, opI64LtS)
-		}
-	case lexer.GT:
-		if isFloat {
-			fc.body = append(fc.body, opF64Gt)
-		} else {
-			fc.body = append(fc.body, opI64GtS)
-		}
-	case lexer.LEQ:
-		if isFloat {
-			fc.body = append(fc.body, opF64Le)
-		} else {
-			fc.body = append(fc.body, opI64LeS)
-		}
-	case lexer.GEQ:
-		if isFloat {
-			fc.body = append(fc.body, opF64Ge)
-		} else {
-			fc.body = append(fc.body, opI64GeS)
-		}
-	case lexer.AND:
-		fc.body = append(fc.body, opI32And)
-	case lexer.OR:
-		fc.body = append(fc.body, opI32Or)
+	ops, known := binaryOpcodes[e.Op]
+	if !known {
+		return
 	}
+	opcode := ops.i64
+	if ty := e.Left.ExprType(); ty != nil {
+		switch ty.Name {
+		case "Float":
+			if ops.f64 != 0 {
+				opcode = ops.f64
+			}
+		case "Bool", "Char":
+			if ops.i32 != 0 {
+				opcode = ops.i32
+			}
+		}
+	}
+	fc.body = append(fc.body, opcode)
+}
+
+var binaryOpcodes = map[lexer.TokenType]struct{ i64, f64, i32 byte }{
+	lexer.PLUS:    {i64: opI64Add, f64: opF64Add},
+	lexer.MINUS:   {i64: opI64Sub, f64: opF64Sub},
+	lexer.STAR:    {i64: opI64Mul, f64: opF64Mul},
+	lexer.SLASH:   {i64: opI64DivS, f64: opF64Div},
+	lexer.PERCENT: {i64: opI64RemS},
+	lexer.EQ:      {i64: opI64Eq, f64: opF64Eq, i32: opI32Eq},
+	lexer.NEQ:     {i64: opI64Ne, f64: opF64Ne, i32: opI32Ne},
+	lexer.LT:      {i64: opI64LtS, f64: opF64Lt, i32: opI32LtS},
+	lexer.GT:      {i64: opI64GtS, f64: opF64Gt, i32: opI32GtS},
+	lexer.LEQ:     {i64: opI64LeS, f64: opF64Le, i32: opI32LeS},
+	lexer.GEQ:     {i64: opI64GeS, f64: opF64Ge, i32: opI32GeS},
 }
 
 func (fc *funcCompiler) compileUnaryExpr(e *ir.UnaryExpr) {
@@ -881,15 +864,8 @@ func (fc *funcCompiler) compileCallExpr(e *ir.CallExpr) {
 		for _, arg := range e.Args {
 			fc.compileExpr(arg)
 		}
-		// Look up function index
-		if idx, ok := fc.gen.funcIndex[e.Function]; ok {
-			fc.body = append(fc.body, opCall)
-			fc.body = append(fc.body, encodeLEB128U(uint64(idx))...)
-		} else {
-			// Unknown function; push default
-			fc.body = append(fc.body, opI64Const)
-			fc.body = append(fc.body, encodeLEB128S(0)...)
-		}
+		index, ok := fc.lookupFunction(e.Function)
+		fc.emitCall(index, ok)
 	case ir.CallConstructor:
 		// Simplified: push 0 pointer
 		fc.body = append(fc.body, opI32Const)
@@ -899,6 +875,17 @@ func (fc *funcCompiler) compileCallExpr(e *ir.CallExpr) {
 		fc.body = append(fc.body, opI32Const)
 		fc.body = append(fc.body, encodeLEB128S(0)...)
 	}
+}
+
+func (fc *funcCompiler) lookupFunction(name string) (int, bool) {
+	if index, exists := fc.gen.funcIndex[fc.prefix+name]; exists {
+		return index, true
+	}
+	if index, exists := fc.gen.funcIndex[name]; exists && fc.gen.declarations[index].function.IsSpecialization {
+		return index, true
+	}
+	index, exists := fc.gen.funcOrigins[name]
+	return index, exists
 }
 
 func (fc *funcCompiler) compileBuiltinCall(e *ir.CallExpr) {
@@ -936,13 +923,11 @@ func (fc *funcCompiler) compileMethodCallExpr(e *ir.MethodCallExpr) {
 		for _, arg := range e.Args {
 			fc.compileExpr(arg)
 		}
-		if idx, ok := fc.gen.funcIndex[mangledName]; ok {
-			fc.body = append(fc.body, opCall)
-			fc.body = append(fc.body, encodeLEB128U(uint64(idx))...)
-		} else {
-			fc.body = append(fc.body, opI64Const)
-			fc.body = append(fc.body, encodeLEB128S(0)...)
+		index, ok := fc.gen.funcIndex[mangledName]
+		if !ok {
+			index, ok = fc.gen.funcIndex[e.Method]
 		}
+		fc.emitCall(index, ok)
 		return
 	}
 
@@ -951,6 +936,15 @@ func (fc *funcCompiler) compileMethodCallExpr(e *ir.MethodCallExpr) {
 	// Regular method call - simplified
 	fc.body = append(fc.body, opI64Const)
 	fc.body = append(fc.body, encodeLEB128S(0)...)
+}
+
+func (fc *funcCompiler) emitCall(index int, found bool) {
+	if found {
+		fc.body = append(fc.body, opCall)
+		fc.body = append(fc.body, encodeLEB128U(uint64(index))...)
+	} else {
+		fc.body = append(fc.body, opI64Const, 0)
+	}
 }
 
 // ensureI32 adds a conversion to i32 if the expression type is not already i32-compatible.

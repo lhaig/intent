@@ -1,0 +1,5 @@
+module published version "1.0.0";
+
+public entity Missing {}
+
+public entity Generic<T> {}
