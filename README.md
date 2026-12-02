@@ -205,6 +205,12 @@ The `showcase/` directory demonstrates the same `task_queue.intent` source compi
 
 All four options use **unmodified compiler output** -- no hand-edited generated code.
 
+### Recipe Book
+
+Recipe Book is a standalone household cookbook with recipe scaling, meal
+planning, and shared shopping lists. It compiles recipe rules from Intent
+and records the Attractor workflow used to verify changes. [Recipe Book](https://github.com/lhaig/recipe-book)
+
 ## Project Structure
 
 ```
