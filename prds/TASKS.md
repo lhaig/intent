@@ -44,7 +44,7 @@ scaling preserves ingredient ratios, and the list combines only compatible units
 Commit the changes for each implementation milestone once its acceptance
 checks pass.
 
-## Phase 40A.2: Stage2 Comment Preservation — COMPLETE (2026-06-15)
+## Phase 58: Phase 40A.2: Stage2 Comment Preservation — COMPLETE (2026-06-15)
 
 Closes the comment-preservation half of the byte-equal self-format gate for the
 self-hosted formatter (`selfhost/formatter/`). Sub-pieces C (source-order) and B
@@ -60,7 +60,7 @@ self-hosted formatter (`selfhost/formatter/`). Sub-pieces C (source-order) and B
 
 **Phase 40A.2 complete** — comments now round-trip in 4 positions: leading-decl, between-statement, inline-after-statement, trailing-EOF.
 
-## Phase 40A.3: Real-file byte-equal self-format — COMPLETE (2026-06-15)
+## Phase 59: Phase 40A.3: Real-file byte-equal self-format — COMPLETE (2026-06-15)
 
 **Byte-equal self-format achieved on all 4 stage2 files** (`lexer.intent`,
 `ast.intent`, `parser.intent`, `format.intent`): `format(parse(src)) == src`.
@@ -224,7 +224,7 @@ self-hosting blocker (valid code rejected), invisible to the single-file
 | 53a | generic-entity-instantiation arity | ADR 0056 | DONE (2026-07-03) | A generic constructor call parses as an ex_ident callee with type args baked into the name (`Stack<Int>()` → callee.name == "Stack<Int>"); parse_type splits base + type_args. After the arg-recursion (stage1 order: args then arity), when the base is a generic entity WITH a constructor: no type args → `generic entity 'X' requires type arguments`; wrong count → `entity 'X' expects N type arguments, got M`. Anchored at the callee (= stage1 CallExpr.Pos()), base name in the message. has_constructor guard avoids the generic-arity error when stage1 emits `has no constructor` first. Fixtures use BARE constructor-call statements (a let-binding would make stage1 emit a second `type mismatch` that stage2's Unknown ctor-return can't reproduce). commit TBD. +2 fixtures (diff-checker 86/86), +4 tests (278) |
 | 53 | remaining phase-53 gaps | — | DONE (2026-07-10) | Entity `has no constructor` and extern type resolution diagnostics, plus trait-method contract parsing. Remaining diagnostics are tracked in Phase 58. |
 
-## Backlog
+## Phase 60: Backlog
 
 | # | Task | PRD | Status | Notes |
 |---|------|-----|--------|-------|

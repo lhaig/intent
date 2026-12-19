@@ -37,3 +37,9 @@ advisor_mode: always        # Opus advisor reviews plans + completed work
 default_model: sonnet       # workers implement on Sonnet
 quick_model: haiku
 progress_compress_after: 10
+advisor_model: opus  # any valid model
+verify_rigor: single  # single | adversarial - Mode 5 verification depth
+security_max_reqs_per_prd: 8  # positive integer - Mode 10 requirements verified per PRD; extras are logged
+
+## Cleanup
+sweep_mode: offer  # off | offer | auto - post-phase sweep (Mode 9)
